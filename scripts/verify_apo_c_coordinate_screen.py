@@ -1,0 +1,347 @@
+"""Export each accepted assembly and validate the actual pocket and coordinates."""
+
+import argparse
+import time
+from pathlib import Path
+
+import apo_c_autopilot as auto
+import gemmi
+import numpy as np
+from apo_c_coordinate_screen import prepare
+from apo_c_pilot import now, read_json, write_json
+from scipy.spatial import cKDTree
+from verify_apo_c_autopilot import (
+    atoms,
+    audit_delivery_assembly,
+    check_observation,
+    instances,
+)
+
+
+def real_site(case, holo, candidate, obs):
+    h = gemmi.read_structure(case["source_uri"])
+    c = gemmi.read_structure(candidate)
+    hi = instances(h, holo["identity"]["assembly"])
+    ci = instances(c, obs["assembly"])
+    hk = holo["binding_instance"]
+    ck = obs["instance"]
+    ho, hrows = hi[hk]
+    co, crows = ci[ck]
+    hr = {r.label_seq: r for _, r in hrows if r.label_seq}
+    cr = {r.label_seq: r for _, r in crows if r.label_seq}
+    target_points = []
+    for key, _, _, _, chain, num, comp in case["identity"]["target_residue_instances"]:
+        ope, rows = hi[key]
+        selected = [r for a, r in rows if a == chain and str(r.seqid) == num and r.name == comp]
+        assert len(selected) == 1
+        target_points.extend(atoms(selected[0], ope))
+    footprint = {row["holo_label_seq"]: row["candidate_label_seq"] for row in obs["mapped_site"]}
+    ha = []
+    ca = []
+    candidate_site = []
+    missing = []
+    n_atoms = 0
+
+    def names(res):
+        return {a.name for a in res if a.occ > 0 and not a.element.is_hydrogen}
+
+    def coord(r, op):
+        aa = sorted([a for a in r if a.name == "CA" and a.occ > 0], key=lambda a: (-a.occ, a.altloc))
+        return None if not aa else list(op.transform.apply(aa[0].pos))
+
+    for i, j in footprint.items():
+        if i not in hr or j not in cr or hr[i].name != cr[j].name or not names(hr[i]) <= names(cr[j]):
+            missing.append(i)
+        if j in cr:
+            candidate_site.extend(atoms(cr[j], co))
+        if i in hr and j in cr:
+            x, y = coord(hr[i], ho), coord(cr[j], co)
+            if x is not None and y is not None:
+                ha.append(x)
+                ca.append(y)
+        if j in cr:
+            n_atoms += len(names(cr[j]))
+    rivals = []
+    near = []
+    projects = None
+    if len(ha) >= 3 and np.linalg.matrix_rank(np.asarray(ha) - np.mean(ha, axis=0)) >= 2:
+        # Gemmi superposition is a different implementation than the screening SVD.
+        sup = gemmi.superpose_positions(
+            [gemmi.Position(*v) for v in ca], [gemmi.Position(*v) for v in ha]
+        )
+        projects = cKDTree(
+            np.array([list(sup.transform.apply(gemmi.Position(*p))) for p in target_points])
+        )
+    tree = cKDTree(candidate_site) if candidate_site else None
+    if tree:
+        for key, (op, rows) in ci.items():
+            if key == ck:
+                continue
+            for auth, res in rows:
+                if res.is_water():
+                    continue
+                points = atoms(res, op)
+                if not points:
+                    continue
+                ds = float(np.min(tree.query(points)[0]))
+                dprobe = None if projects is None else float(np.min(projects.query(points)[0]))
+                item = {
+                    "instance": key,
+                    "chain": auth,
+                    "residue": str(res.seqid),
+                    "component": res.name,
+                    "distance_to_pocket_A": round(ds, 4),
+                    "distance_to_placed_ligand_A": None if dprobe is None else round(dprobe, 4),
+                }
+                if ds <= 4:
+                    near.append(item)
+                if dprobe is not None and dprobe <= 2:
+                    rivals.append(item)
+    return dict(
+        missing_or_different=missing,
+        mapped=len(footprint),
+        atom_names_observed=n_atoms,
+        nonwater_near_pocket=near,
+        projected_ligand_clashes=rivals,
+        local_ca_rmsd_independent_A=None if projects is None else sup.rmsd,
+    )
+
+
+def audit_asset(source, metadata, assembly, model, asset, links=()):
+    rec = audit_delivery_assembly(source, metadata, assembly, model, asset, links)
+    keys = [
+        "source_identity_revision_and_hash_ok",
+        "output_model_matches",
+        "atom_ids_and_altloc_ok",
+        "coordinates_ok",
+        "occupancy_ok",
+        "applicable_connection_endpoints_ok",
+        "hash_ok",
+    ]
+    if not all(rec[k] for k in keys):
+        raise ValueError(f"assembly export differs from fixed original: {rec}")
+    return rec
+
+
+def independent_domain(holo, holo_path, candidate_path, proof):
+    """Read deposited ranges independently from the source mmCIF category."""
+
+    def spans(block, accession, author):
+        cat = block.get_mmcif_category("_struct_ref_seq.")
+        out = []
+        for i, pdb_acc in enumerate(cat["pdbx_db_accession"]):
+            if pdb_acc != accession or author not in [
+                s.strip() for s in cat["pdbx_strand_id"][i].split(",")
+            ]:
+                continue
+            out.append(
+                tuple(
+                    int(cat[k][i])
+                    for k in ("seq_align_beg", "seq_align_end", "db_align_beg", "db_align_end")
+                )
+            )
+        return out
+
+    hb = gemmi.cif.read(str(holo_path)).sole_block()
+    cb = gemmi.cif.read(str(candidate_path)).sole_block()
+    canonical = proof["accession"]
+    site = []
+    for row in holo["site_residues"]:
+        n = row["label_seq"]
+        found = {
+            k + n - i
+            for i, j, k, l in spans(hb, canonical, row["author_chain"])
+            if i <= n <= j and j - i == l - k
+        }
+        if len(found) != 1:
+            raise ValueError("ambiguous Holo reference position")
+        site.extend(found)
+    if set(site) != set(proof["holo_site_uniprot"]):
+        raise ValueError("Holo domain mismatch")
+    structure = gemmi.make_structure_from_block(cb)
+    for chain in proof["candidate_chains"]:
+        deposited = spans(cb, canonical, chain["author_chain"])
+        if {tuple(s) for s in chain["reference_segments"]} != set(deposited):
+            raise ValueError("reference spans differ")
+        entity = structure.get_entity(chain["entity"])
+        positions = {n for i, j, k, l in deposited if j - i == l - k for n in range(i, j + 1)}
+        sequence_positions = set(range(1, len(entity.full_sequence) + 1))
+        if sequence_positions - positions != set(chain["expression_tag_or_initiator_positions"]):
+            raise ValueError("incomplete reference coverage")
+        if any(k <= n <= l for i, j, k, l in deposited for n in site):
+            raise ValueError("candidate contains a pocket position")
+    return {
+        "matches": True,
+        "holo_position_count": len(site),
+        "candidate_chains_checked": len(proof["candidate_chains"]),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument(
+        "--controls", type=Path, help="Independent review controls, used only after screening"
+    )
+    args = parser.parse_args()
+    root = args.run
+    rank = read_json(root / "ranking.json")
+    controls = read_json(args.controls) if args.controls else []
+    all_deliveries = []
+    audits = []
+    challenge = []
+    t = time.monotonic()
+    cpu = time.process_time()
+    start = now()
+    assets = {}
+    for entry in read_json(root / "sample.json"):
+        case, holo, prepared = prepare(root, entry["case"]["id"])
+        h = case["pdb"]
+        folder = root / "deliveries" / h
+        folder.mkdir(parents=True, exist_ok=True)
+        write_json(folder / "holo.json", holo)
+        records = []
+        for spec in rank[h]:
+            p = spec["pdb"]
+            pth = root / "screen" / h / p
+            evidence = read_json(pth / "evidence.json")
+            result = read_json(pth / "screen.json")
+            evidence["materialized_assemblies"] = auto.materialize_candidate(evidence, p, folder, 0)
+            asset_record = folder / (p + ".evidence.json")
+            write_json(asset_record, evidence)
+            row = {"pdb": p, "evidence_path": str(asset_record)}
+            delivered = auto.deliver_observations(case, holo, prepared, [row], folder)
+            if len(delivered) != len(result["copies"]):
+                raise ValueError("accepted copy omitted")
+            for v in delivered:
+                obs = v["apo_observation"]
+                cp = next(
+                    c
+                    for c in result["copies"]
+                    if c["assembly"] == obs["assembly"] and c["instance"] == obs["instance"]
+                )
+                v.update(
+                    rank=spec["rank"],
+                    tied_entries=spec["tie"],
+                    geometry=cp["geometry"],
+                    construct=cp["construct"],
+                    resolution_A=cp["resolution_A"],
+                    R_free=cp["R_free"],
+                    scope="fixed experimental assembly/model/receptor copy, specified target site",
+                )
+                v["author_annotation"] = result["author_annotation"]
+                records.append(v)
+                checks = [
+                    (
+                        v["apo_original"]["path"],
+                        v["apo_original"] | {"pdb": p},
+                        obs["assembly"],
+                        obs["model"],
+                        v["apo_assembly"],
+                        [],
+                    ),
+                    (
+                        v["holo_original"],
+                        {
+                            "pdb": h,
+                            "revision": holo["source_revision"],
+                            "sha256": holo["source_sha256"],
+                        },
+                        holo["identity"]["assembly"],
+                        holo["model"],
+                        v["holo_assembly"],
+                        [c["id"] for c in holo["target_connections"]],
+                    ),
+                ]
+                for src, md, asm, m, asset, links in checks:
+                    if asset["path"] not in assets:
+                        assets[asset["path"]] = audit_asset(src, md, asm, m, asset, links)
+                e, o = next(
+                    (entity, raw)
+                    for entity in evidence["entities"]
+                    for raw in entity["assembly_observations"]
+                    if raw.get("instance") == obs["instance"] and raw["assembly"] == obs["assembly"]
+                )
+                qc = check_observation(case, holo, evidence, e, o)
+                extra = real_site(case, holo, v["apo_original"]["path"], o)
+                measured = extra["local_ca_rmsd_independent_A"]
+                saved = cp["geometry"].get("pocket_after_pocket_fit_A")
+                same_measure = (measured is None and saved is None) or (
+                    measured is not None and saved is not None and abs(measured - saved) < 0.0002
+                )
+                checks_ok = (
+                    all(
+                        qc[k]
+                        for k in (
+                            "holo_site_matches_source",
+                            "candidate_site_observed_count_matches",
+                            "candidate_contact_set_and_distances_match",
+                        )
+                    )
+                    and not extra["missing_or_different"]
+                    and not extra["projected_ligand_clashes"]
+                    and same_measure
+                )
+                if not checks_ok:
+                    raise ValueError(f"geometry cross-check failed: {h} {p} {qc} {extra}")
+                audits.append(dict(holo=h, pdb=p, pass_all=checks_ok, **qc, **extra))
+            all_deliveries.append([h, p])
+        write_json(folder / "pairs.json", records)
+        for control in (c for c in controls if c["holo"] == h):
+            p, expected = control["pdb"], control["expected"]
+            path = root / "screen" / h / p
+            res = read_json(path / "screen.json")
+            if res["status"] == "EXCLUDE_DOMAIN" and expected == "EXCLUDE":
+                proof = read_json(path / "domain.json")
+                src = read_json(root / "sources.json")[p]["source"][0]
+                challenge.append(
+                    dict(
+                        holo=h,
+                        pdb=p,
+                        status=res["status"],
+                        independent=independent_domain(holo, case["source_uri"], src, proof),
+                    )
+                )
+                continue
+            ev = read_json(path / "evidence.json")
+            obs = ev["entities"][0]["assembly_observations"][0]
+            extra = real_site(case, holo, ev["candidate_source"]["path"], obs)
+            qc = check_observation(case, holo, ev, ev["entities"][0], obs)
+            if res["status"] != expected or not all(
+                qc[k]
+                for k in (
+                    "holo_site_matches_source",
+                    "candidate_site_observed_count_matches",
+                    "candidate_contact_set_and_distances_match",
+                )
+            ):
+                raise ValueError("control changed")
+            if expected == "REVIEW" and not extra["missing_or_different"]:
+                raise ValueError("unobserved control has complete site")
+            if expected == "EXCLUDE" and not (
+                extra["projected_ligand_clashes"]
+                or any(
+                    x["component"] == holo["target_members"][0]["component"]
+                    for x in extra["nonwater_near_pocket"]
+                )
+            ):
+                raise ValueError("target occupancy control not reproduced")
+            challenge.append(dict(holo=h, pdb=p, status=expected, geometry=extra, independent=qc))
+    write_json(
+        root / "delivery_audit.json",
+        dict(
+            start=start,
+            finish=now(),
+            seconds=time.monotonic() - t,
+            cpu_s=time.process_time() - cpu,
+            entries=all_deliveries,
+            copies=audits,
+            assembly_assets=list(assets.values()),
+            controls=challenge,
+        ),
+    )
+    print("VERIFIED", len(all_deliveries), len(audits), len(assets), flush=True)
+
+
+if __name__ == "__main__":
+    main()

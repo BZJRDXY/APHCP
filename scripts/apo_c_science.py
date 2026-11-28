@@ -427,10 +427,10 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment):
                 [r['holo_label_seq'] for r in obs['mapped_site']], cres, op, site_coords)}
 
 
-def decide_candidate(holo, prepared, evidence, literature=None):
+def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False):
     if evidence['status'] != 'SOURCE_AND_ENTITY_READ':
         technical = evidence['status'] not in {'SOURCE_ENTITY_NOT_RESOLVED', 'SOURCE_REVISION_CONFLICT_REQUIRES_REVIEW'}
-        return {'rule': RULE, 'status': 'TECHNICAL_GAP' if technical else 'REVIEW', 'reasons': [evidence['status']],
+        return {'rule': 'single-chain-coordinate-site-v1' if coordinate_site else RULE, 'status': 'TECHNICAL_GAP' if technical else 'REVIEW', 'reasons': [evidence['status']],
                 'candidate_experiment': {'status': 'NOT_ASSESSED'}, 'delivery_eligible': False}
     hblock, hs, _, _, _ = prepared
     block = gemmi.cif.read(evidence['candidate_source']['path']).sole_block()
@@ -495,7 +495,11 @@ def decide_candidate(holo, prepared, evidence, literature=None):
                 or facts['incomplete_site_altloc_positions'] or facts['near_nonwater_instances']))
             if altloc_pending:
                 reasons.append('ALTERNATE_CONFORMATIONS_REQUIRE_REVIEW')
-            if facts['covalent_site_links'] or any(r.get('component') not in STANDARD for r in obs['mapped_site']):
+            # A missing observed residue establishes incompleteness, not a chemical modification.
+            # Keep the historical adjudicator's labels when replaying its original policy.
+            modified_site = any(row.get('component') not in STANDARD for row in obs['mapped_site']
+                                if row.get('component') or not coordinate_site)
+            if facts['covalent_site_links'] or modified_site:
                 reasons.append('SITE_MODIFICATION_OR_COVALENT_CONTEXT')
             if facts['site_metal_coordination']:
                 reasons.append('SITE_METAL_COORDINATION_REQUIRES_REVIEW')
@@ -503,7 +507,7 @@ def decide_candidate(holo, prepared, evidence, literature=None):
                 reasons.append('NONWATER_CONTACT_IN_MAPPED_SITE')
             if facts['zero_occupancy_nearby_components']:
                 reasons.append('DEPOSITED_NEARBY_COMPONENT_HAS_ZERO_OCCUPANCY')
-            if experimental['preparation_conflicts_or_unresolved_additions']:
+            if not coordinate_site and experimental['preparation_conflicts_or_unresolved_additions']:
                 reasons.append('EXPERIMENT_PREPARATION_CONTEXT_REQUIRES_REVIEW')
             if experimental['method'] != 'X-RAY DIFFRACTION' or len(structure) != 1 or len(hs) != 1:
                 reasons.append('METHOD_OR_MODEL_OUTSIDE_ORDINARY_SCOPE')
@@ -512,7 +516,7 @@ def decide_candidate(holo, prepared, evidence, literature=None):
                             'UNRESOLVED' if (not identity or altloc_pending
                                or facts['unresolved_nonwater_contacts'] or facts['site_metal_coordination']
                                or facts['covalent_site_links'] or facts['zero_occupancy_nearby_components']
-                               or any(r.get('component') not in STANDARD for r in obs['mapped_site'])) else
+                               or modified_site) else
                            'OBSERVED_NO_COMPETING_OCCUPANCY')
             if ordinary_target and identity and facts['occupied_subsites']:
                 if len(models) == 1:
@@ -532,7 +536,7 @@ def decide_candidate(holo, prepared, evidence, literature=None):
             if site_status != 'OCCUPIED':
                 pending_experiment.append(obs['decision'])
             observations.append(obs)
-    if (literature is not None and experimental['status'] in {'DEPOSITION_CONTEXT', 'NOT_ESTABLISHED'}
+    if (not coordinate_site and literature is not None and experimental['status'] in {'DEPOSITION_CONTEXT', 'NOT_ESTABLISHED'}
             and any(d['delivery_eligible'] for d in pending_experiment)):
         article = literature(experimental)
         experimental['literature'] = article
@@ -543,6 +547,10 @@ def decide_candidate(holo, prepared, evidence, literature=None):
             experimental['evidence'].append(article['support'])
     for decision in pending_experiment:
         decision['experimental_state'] = experimental['status']
+        if coordinate_site:
+            if decision['delivery_eligible']:
+                decision['reasons'].append('OBSERVED_MAPPED_SITE_WITHOUT_RELATED_MODELLED_OCCUPANCY')
+            continue
         if experimental.get('literature', {}).get('conflict'):
             decision['reasons'].append('EXPERIMENT_DOCUMENTED_ACTIVE_SITE_INHIBITION')
             decision.update(status='REVIEW', delivery_eligible=False)
@@ -560,7 +568,7 @@ def decide_candidate(holo, prepared, evidence, literature=None):
         status = 'TECHNICAL_GAP'
     else:
         status = 'REVIEW'
-    return {'rule': RULE, 'status': status, 'candidate_experiment': experimental, 'holo_target_role': binding_role,
+    return {'rule': 'single-chain-coordinate-site-v1' if coordinate_site else RULE, 'status': status, 'candidate_experiment': experimental, 'holo_target_role': binding_role,
             'delivery_eligible': status == 'SUPPORTED_RESEARCH_PAIR',
             'candidate_model_scope': {'deposited': models, 'inspected': models[:1], 'unexamined': models[1:]},
             'observation_states': states,

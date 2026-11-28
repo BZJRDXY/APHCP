@@ -494,6 +494,28 @@ def apo_publisher_entry_section(root, source):
             f'Publisher discovery used **{requests}** HTTP requests. These controls add no new blind cases.\n\n')
 
 
+def apo_coordinate_site_section(root, source):
+    data, _ = receipt(root, source)
+    groups = counts(data['counts'], ('PASS', 'EXCLUDE', 'EXCLUDE_DOMAIN', 'REVIEW', 'SCOPE', 'TECHNICAL'))
+    require(sum(groups.values()) == count(data['relations']) and groups['TECHNICAL'] == 0
+            and groups['PASS'] == len(data['ranked_pairs']) == sum(len(x['ordered_apo']) for x in data['by_holo'])
+            and groups['EXCLUDE_DOMAIN'] == count(data['verified_domain_count'])
+            and data['rechecked_sites'] == data['accepted_copies'] >= groups['PASS']
+            and data['sample_n'] == len(data['by_holo'])
+            and data['holo_with_apo'] == sum(bool(x['ordered_apo']) for x in data['by_holo'])
+            and data['all_qualified_delivered'] and data['all_deliveries_byte_identical_to_pre_domain']
+            and SHA.fullmatch(data['sample_sha256']), 'Apo coordinate pilot receipts disagree')
+    return (f"On {date.fromisoformat(data['decision_date_shanghai']).isoformat()} (Asia/Shanghai), "
+            f"a mixed control and stratified pilot screened **{data['relations']}** experimental PDB "
+            f"candidates for **{data['sample_n']}** Holo targets from a historical set of "
+            f"{data['sampled_from_pdb']} distinct Holo PDB entries. Structural screening delivered "
+            f"**{groups['PASS']}** target–Apo pairs across **{data['holo_with_apo']}** targets. "
+            f"Every accepted copy was independently read back ({data['accepted_copies']} copies). "
+            f"{groups['EXCLUDE_DOMAIN']} entries lacked the target domain, {groups['EXCLUDE']} had "
+            f"modeled site occupancy, {groups['REVIEW']} remained unresolved, and {groups['SCOPE']} "
+            f"were outside the single-model X-ray pilot scope. The mixed sample measures pilot yield.\n\n")
+
+
 def render(root: Path, current_runtime: str):
     require(SHA.fullmatch(current_runtime), 'Invalid current public runtime fingerprint')
     src = json.loads((root / SOURCES).read_text(encoding='utf-8-sig'))
@@ -571,6 +593,8 @@ def render(root: Path, current_runtime: str):
         apo += apo_first_yield_section(root, src['apo_first_yield'])
     if src.get('apo_publisher_entry'):
         apo += apo_publisher_entry_section(root, src['apo_publisher_entry'])
+    if src.get('apo_coordinate_site_pilot'):
+        apo += apo_coordinate_site_section(root, src['apo_coordinate_site_pilot'])
     pending = '\n'.join(f'- {PENDING[k]}' for k in src['open_review']) or '- None listed in this snapshot.'
     return f'''# APHCP public verification snapshot
 

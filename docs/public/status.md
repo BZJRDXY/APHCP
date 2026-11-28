@@ -2,7 +2,7 @@
 
 Generated during GitHub synchronization from accepted local receipts. The dates below are **evidence dates**, not the time this page was generated. This snapshot describes inventory and unpublished staging; it is not a dataset release or a live service status.
 
-Public runtime fingerprint (SHA-256): `9b82b2bef8fa7d349104809e16d185bae7053ff957298228b51a1a6402ac2e7e`
+Public runtime fingerprint (SHA-256): `b7c6bc1d3db6b60de07e742f9d8bba2d98b80fb6adf43f4422d88e5397a9ea26`
 
 ## M1 · Metadata inventory
 
@@ -110,6 +110,8 @@ Public runtime fingerprint (SHA-256): `9b82b2bef8fa7d349104809e16d185bae7053ff95
 - A bounded search extension inspected **95** extra candidates in **20** targets. **0** extra pairs passed. **16** fixed source files were reused across shards. A forced worker exit preserved completed results when the drill restarted the same command.
 
 On 2026-11-28, a subsequent test supplied only Holo inputs for **2** previously reviewed targets. The ordinary search and assessment workflow delivered **2** target–Apo pairs with publisher figures and verified structures. Publisher discovery used **6** HTTP requests. These controls add no new blind cases.
+
+On 2026-11-29 (Asia/Shanghai), a mixed control and stratified pilot screened **408** experimental PDB candidates for **10** Holo targets from a historical set of 940 distinct Holo PDB entries. Structural screening delivered **10** target–Apo pairs across **5** targets. Every accepted copy was independently read back (12 copies). 56 entries lacked the target domain, 252 had modeled site occupancy, 82 remained unresolved, and 8 were outside the single-model X-ray pilot scope. The mixed sample measures pilot yield.
 
 ## Open review
 

@@ -1,0 +1,455 @@
+"""Screen every accession hit at a fixed Holo site, then rank the qualified copies.
+
+The input directory contains the frozen samples, RCSB entities and validated
+revision manifests from the pilot. Each candidate is classified individually.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import resource
+import time
+import traceback
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
+from itertools import groupby
+from pathlib import Path
+
+import apo_c_autopilot as auto
+import apo_c_pair as pair
+import apo_c_science as science
+import gemmi
+import numpy as np
+from apo_c_pilot import now, read_json, sha, write_json
+from apo_c_triplet_regression import residue_index
+from holo_source_mapping import assembly_instances
+
+
+def coordinate_metrics(holo, prepared, structure, obs, alignment):
+    hinst = assembly_instances(prepared[1], str(holo["identity"]["assembly"]), prepared[1][0])
+    cinst = assembly_instances(structure, str(obs["assembly"]), structure[0])
+    ho, _, hr = hinst[holo["binding_instance"]]
+    co, _, cr = cinst[obs["instance"]]
+    hh, cc = residue_index(hr), residue_index(cr)
+    q = t = 0
+    mapping = {}
+    for number, op in re.findall(r"(\d+)([MID])", alignment["cigar"]):
+        n = int(number)
+        if op == "M":
+            mapping.update((q + i, t + i) for i in range(1, n + 1))
+        q += n if op in "MI" else 0
+        t += n if op in "MD" else 0
+    if any(mapping.get(r["holo_label_seq"]) != r["candidate_label_seq"] for r in obs["mapped_site"]):
+        raise ValueError("deposited site mapping differs from alignment")
+
+    def alpha(res, operator):
+        atoms = [a for a in res if a.name == "CA" and a.occ > 0]
+        if not atoms:
+            return None
+        atom = min(atoms, key=lambda a: (-a.occ, a.altloc))
+        return pair.atom_pos(atom, operator)
+
+    hxyz, cxyz, indices = [], [], []
+    for n, m in sorted(mapping.items()):
+        if n not in hh or m not in cc or hh[n][1].name != cc[m][1].name:
+            continue
+        x, y = alpha(hh[n][1], ho), alpha(cc[m][1], co)
+        if x is not None and y is not None:
+            hxyz.append(x)
+            cxyz.append(y)
+            indices.append(n)
+    hxyz, cxyz = np.array(hxyz), np.array(cxyz)
+    target_positions = {r["holo_label_seq"] for r in obs["mapped_site"]}
+    ip = [i for i, n in enumerate(indices) if n in target_positions]
+    out = {
+        "chain_ca_count": len(indices),
+        "pocket_ca_count": len(ip),
+        "pocket_total": len(target_positions),
+        "altloc_policy": "positive-occupancy CA with greatest occupancy, label as deterministic tie break",
+    }
+    if len(ip) < 3 or np.linalg.matrix_rank(hxyz[ip] - hxyz[ip].mean(0)) < 2:
+        return out
+    rot, shift, chain_rmsd = pair.align_coordinates(hxyz, cxyz)
+    displacements = np.linalg.norm(hxyz[ip] @ rot + shift - cxyz[ip], axis=1)
+    values = []
+    for i, d in zip(ip, displacements):
+        n = indices[i]
+        m = mapping[n]
+        hc, hr0 = hh[n]
+        ac, ar = cc[m]
+        values.append(
+            {
+                "holo_chain": hc,
+                "holo_seq": str(hr0.seqid),
+                "apo_chain": ac,
+                "apo_seq": str(ar.seqid),
+                "residue": hr0.name,
+                "holo_label_seq": n,
+                "apo_label_seq": m,
+                "ca_displacement_A": round(float(d), 4),
+            }
+        )
+    # An independent measurable descriptor of pocket density, not used for ordering.
+    pocket_b = [
+        a.b_iso
+        for n in target_positions
+        for a in cc[mapping[n]][1]
+        if a.name == "CA" and a.occ > 0 and a.b_iso > 0
+    ]
+    chain_b = [
+        a.b_iso for _, res in cc.values() for a in res if a.name == "CA" and a.occ > 0 and a.b_iso > 0
+    ]
+    return out | {
+        "chain_fit_rmsd_A": round(chain_rmsd, 4),
+        "pocket_after_chain_fit_A": round(float(np.sqrt(np.mean(displacements**2))), 4),
+        "pocket_after_pocket_fit_A": round(pair.align_coordinates(hxyz[ip], cxyz[ip])[2], 4),
+        "mean_pocket_ca_B_over_chain_mean": round(float(np.mean(pocket_b) / np.mean(chain_b)), 5)
+        if pocket_b and chain_b
+        else None,
+        "per_residue": values,
+        "largest": max(values, key=lambda v: v["ca_displacement_A"]),
+    }
+
+
+def numeric(block, tag):
+    value = block.find_value(tag)
+    try:
+        n = float(value)
+        return n if np.isfinite(n) and n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def order_key(copy):
+    a = copy["alignment"]
+    return (
+        0 if copy["construct"] == "IDENTICAL" else 1,
+        -round(min(a["query_coverage"], a["candidate_coverage"]), 2),
+        round(copy["resolution_A"], 1) if copy["resolution_A"] is not None else 999.0,
+    )
+
+
+@lru_cache(maxsize=12)
+def prepare(root, system_id):
+    entry = next(x for x in read_json(root / "sample.json") if x["case"]["id"] == system_id)
+    case = entry["case"].copy()
+    catalog = read_json(root / "run.json")["catalog"]
+    case.update(auto.read_holo_role(catalog, case))
+    holo, prepared = auto.prepare_holo(case)
+    if prepared is None:
+        raise ValueError("Holo geometry unavailable")
+    route = read_json(root / "queries" / case["pdb"] / "used.json")
+    canonical = route["accession"]
+    if canonical != entry["accession"]:
+        raise ValueError("frozen and retrieved accessions differ")
+    if canonical not in prepared[4]:
+        alias = read_json(root / "identity" / f"{canonical}.json")
+        binding = case["identity"]["binding_instances"][0]
+        records = [
+            m
+            for m in route["mapping"]["mappings"]
+            if m["struct_asym_id"] == binding[1] and str(m["entity_id"]) == str(binding[2])
+        ]
+        covered = {
+            n
+            for m in records
+            for n in range(m["start"]["residue_number"], m["end"]["residue_number"] + 1)
+        }
+        if (
+            alias["primary"] != canonical
+            or not prepared[4]
+            or not set(prepared[4]) <= set(alias["secondary"])
+            or not set(prepared[3]) <= covered
+        ):
+            raise ValueError("Holo alias and site not supported by UniProt and SIFTS")
+        holo["identity_reconciliation"] = {
+            "deposited": prepared[4],
+            "canonical": canonical,
+            "receipt": alias["receipt"],
+            "site_span_in_sifts": sorted(prepared[3]),
+        }
+        # Exact per-residue correspondence is still checked on the structures.
+        prepared = (*prepared[:4], [canonical])
+    return case, holo, prepared
+
+
+def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
+    """Prove that every matching construct is wholly outside the Holo site.
+
+    An incomplete annotation, ambiguous mapping or an unexplained sequence end
+    leaves the candidate for the coordinate screen. Only annotated expression
+    tags and initiating residues may fall outside an otherwise complete map.
+    """
+    if len(prepared[4]) != 1:
+        return None
+    accession = prepared[4][0]
+    site = holo["site_residues"]
+    authors = {item["author_chain"] for item in site}
+    if len(authors) != 1:
+        return None
+    holo_ref = pair.reference_positions(prepared[0], accession, next(iter(authors)))
+    if not all(item["label_seq"] in holo_ref for item in site):
+        return None
+    footprint = {holo_ref[item["label_seq"]] for item in site}
+    path, digest, size, version = source["source"]
+    if size > 20_000_000:
+        return None
+    block = gemmi.cif.read(path).sole_block()
+    if pair.revision(block, pdb)[0] != version or sha(Path(path)) != digest:
+        raise ValueError("candidate source differs from its fixed revision")
+    entity_rows = block.get_mmcif_category("_entity_poly.")
+    refs = block.get_mmcif_category("_struct_ref.")
+    coverage = []
+    for identifier in entity_ids:
+        ent = identifier.split("_")[-1]
+        entity_acc = {
+            str(refs["pdbx_db_accession"][i])
+            for i, key in enumerate(refs.get("entity_id", []))
+            if str(key) == ent and str(refs["db_name"][i]).upper() in {"UNP", "UNIPROT"}
+        }
+        if entity_acc != {accession}:
+            return None
+        indices = [i for i, key in enumerate(entity_rows.get("entity_id", [])) if str(key) == ent]
+        if len(indices) != 1:
+            return None
+        i = indices[0]
+        chain_list = str(entity_rows["pdbx_strand_id"][i] or "").split(",")
+        sequence = "".join(str(entity_rows["pdbx_seq_one_letter_code_can"][i] or "").split())
+        if not sequence or not sequence.isalpha() or not chain_list:
+            return None
+        positions = set(range(1, len(sequence) + 1))
+        for ch in chain_list:
+            author = ch.strip()
+            ref = pair.reference_positions(block, accession, author)
+            tags = pair.deposited_tag_positions(block, accession, author)
+            if not ref or not positions <= ref.keys() | tags or not ref.keys() <= positions:
+                return None
+            if any(min(ref) <= n <= max(ref) for n in positions - ref.keys()):
+                return None
+            if footprint.intersection(ref.values()):
+                return None
+            coverage.append(
+                {
+                    "entity": ent,
+                    "author_chain": author,
+                    "length": len(sequence),
+                    "expression_tag_or_initiator_positions": sorted(positions - ref.keys()),
+                    "reference_segments": pair.reference_segments(block, accession, author),
+                }
+            )
+    if not coverage:
+        return None
+    return {
+        "pdb": pdb,
+        "accession": accession,
+        "holo_source_sha256": holo["source_sha256"],
+        "candidate_source_sha256": digest,
+        "revision": version,
+        "holo_site_uniprot": sorted(footprint),
+        "candidate_chains": coverage,
+    }
+
+
+def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain=False):
+    case, holo, prepared = prepare(root, system_id)
+    out = root / "screen" / case["pdb"] / pdb
+    out.mkdir(parents=True, exist_ok=True)
+    initial = time.monotonic()
+    cpu = time.process_time()
+    result = {
+        "holo": case["pdb"],
+        "system_id": system_id,
+        "pdb": pdb,
+        "entities": entities,
+        "copies": [],
+    }
+    methods = [x["method"] for x in metadata.get("exptl") or []]
+    if methods and "X-RAY DIFFRACTION" not in methods:
+        result.update(status="SCOPE", reasons=["METHOD_OUTSIDE_THIS_XRAY_PILOT"])
+    elif not source["source"]:
+        result.update(status="TECHNICAL", reasons=["PINNED_ORIGINAL_UNAVAILABLE"])
+    elif prefilter_domain and (
+        proof := disjoint_reference_domain(holo, prepared, pdb, entities, source)
+    ):
+        write_json(out / "domain.json", proof)
+        result.update(status="EXCLUDE_DOMAIN", reasons=["TARGET_DOMAIN_ABSENT_FROM_CONSTRUCT"])
+    else:
+        cfg = {
+            "max_compressed_bytes": 20000000,
+            "max_asymmetric_unit_atoms": 200000,
+            "max_assembly_instances": 128,
+        }
+        origins = {"RCSB": {"source_rows": [{"entity": x} for x in entities]}}
+        fixed = (source["revision"], tuple(source["source"]), source["origin"], source["receipt"])
+        ev = auto.inspect_candidate(root, case, prepared, pdb, origins, cfg, original=fixed)
+        decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True)
+        ev["scientific_decision"] = decision
+        observations = [
+            (e, o) for e in ev.get("entities", []) for o in e.get("assembly_observations", [])
+        ]
+        reasons = Counter(r for _, o in observations for r in set(o["decision"]["reasons"]))
+        status = decision["status"]
+        if status == "SUPPORTED_RESEARCH_PAIR":
+            block = gemmi.cif.read(source["source"][0]).sole_block()
+            structure = gemmi.make_structure_from_block(block)
+            for e, o in observations:
+                dec = o["decision"]
+                if not dec["delivery_eligible"]:
+                    continue
+                if dec["site_observation"]["status"] != "OBSERVED_NO_COMPETING_OCCUPANCY":
+                    raise ValueError("inconsistent delivery status")
+                alignment = e["sequence_alignment"]
+                metrics = coordinate_metrics(holo, prepared, structure, o, alignment)
+                actual_res = numeric(block, "_refine.ls_d_res_high") or numeric(
+                    block, "_reflns.d_resolution_high"
+                )
+                result["copies"].append(
+                    dict(
+                        assembly=o["assembly"],
+                        model=o["model"],
+                        instance=o["instance"],
+                        entity=e["entity_id"],
+                        label=o["label_asym"],
+                        author_chain=o["author_chain"],
+                        construct=dec["construct_comparison"]["status"],
+                        alignment={k: alignment[k] for k in ("query_coverage", "candidate_coverage")},
+                        resolution_A=actual_res,
+                        R_free=numeric(block, "_refine.ls_R_factor_R_free"),
+                        geometry=metrics,
+                        method=methods,
+                    )
+                )
+            result["copies"].sort(key=lambda c: (order_key(c), str(c["assembly"]), c["instance"]))
+            result["rank_components"] = list(order_key(result["copies"][0]))
+            result["author_annotation"] = decision["candidate_experiment"]["status"]
+        result["observation_counts"] = dict(Counter(o["decision"]["status"] for _, o in observations))
+        result["copy_technical_gaps"] = result["observation_counts"].get("TECHNICAL_GAP", 0)
+        # When only a subset of RCSB entities is observable, absence on the remaining
+        # entities cannot establish a scientific exclusion for the entire PDB entry.
+        unknown_entity = any(not e.get("assembly_observations") for e in ev.get("entities", []))
+        result["status"] = {
+            "SUPPORTED_RESEARCH_PAIR": "PASS",
+            "SCIENTIFIC_EXCLUSION": "EXCLUDE",
+            "TECHNICAL_GAP": "TECHNICAL",
+            "REVIEW": "REVIEW",
+        }[status]
+        if result["status"] == "EXCLUDE" and (
+            unknown_entity or len(ev.get("entities", [])) != len(entities)
+        ):
+            result["status"] = "REVIEW"
+            reasons["UNASSESSED_MATCHING_ENTITY"] += 1
+        if not reasons:
+            reasons.update(
+                decision.get("reasons")
+                or [e.get("status", "NO_OBSERVATION") for e in ev.get("entities", [])]
+                or [ev["status"]]
+            )
+        result["reasons"] = dict(reasons)
+        write_json(out / "evidence.json", ev)
+    result["cpu_s"] = time.process_time() - cpu
+    result["wall_s"] = time.monotonic() - initial
+    result["peak_worker_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    write_json(out / "screen.json", result)
+    return case["pdb"], pdb, result["status"]
+
+
+def screen(job):
+    root, case_id, pdb, *other = job
+    holo = case_id.split(":")[1]
+    path = root / "screen" / holo / pdb
+    if (path / "screen.json").exists():
+        return (holo, pdb, read_json(path / "screen.json")["status"])
+    try:
+        return examine(*job)
+    except Exception as ex:
+        path.mkdir(parents=True, exist_ok=True)
+        write_json(
+            path / "screen.json",
+            {
+                "holo": holo,
+                "system_id": case_id,
+                "pdb": pdb,
+                "status": "TECHNICAL",
+                "copies": [],
+                "reasons": ["MEASUREMENT_ERROR"],
+                "error": repr(ex),
+                "trace": traceback.format_exc(),
+            },
+        )
+        return holo, pdb, "TECHNICAL"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--prefilter-domain", action="store_true")
+    args = parser.parse_args()
+    root = args.run
+    sources = read_json(root / "sources.json")
+    meta = read_json(root / "metadata.json")
+    jobs = []
+    start = now()
+    clock = time.monotonic()
+    for sample in read_json(root / "sample.json"):
+        case = sample["case"]
+        rows = read_json(root / "queries" / case["pdb"] / "used.json")["entities"]
+        for p, entities in sorted(rows.items()):
+            jobs.append((root, case["id"], p, entities, sources[p], meta[p], args.prefilter_domain))
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        for i, row in enumerate(pool.map(screen, jobs, chunksize=1), 1):
+            if i % 25 == 0:
+                print(i, "/", len(jobs), row, flush=True)
+    finish = now()
+    screen_seconds = time.monotonic() - clock
+    t = time.monotonic()
+    result = {}
+    for sample in read_json(root / "sample.json"):
+        case = sample["case"]
+        paths = sorted((root / "screen" / case["pdb"]).glob("*/screen.json"))
+        records = [read_json(p) for p in paths]
+        assert {r["pdb"] for r in records} == set(
+            read_json(root / "queries" / case["pdb"] / "used.json")["entities"]
+        )
+        qualified = sorted(
+            (r for r in records if r["status"] == "PASS"),
+            key=lambda r: (r["rank_components"], r["pdb"]),
+        )
+        ranked = []
+        for key, group in groupby(qualified, key=lambda r: r["rank_components"]):
+            tied = list(group)
+            rank = len(ranked) + 1
+            ranked.extend(
+                dict(
+                    rank=rank,
+                    tie=len(tied),
+                    pdb=r["pdb"],
+                    key=key,
+                    best_copy=r["copies"][0]["instance"],
+                    best_assembly=r["copies"][0]["assembly"],
+                )
+                for r in tied
+            )
+        result[case["pdb"]] = ranked
+    write_json(root / "ranking.json", result)
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    write_json(
+        root / "screen_cost.json",
+        {
+            "start": start,
+            "screen_finished": finish,
+            "screen_s": screen_seconds,
+            "ranking_s": time.monotonic() - t,
+            "workers": args.workers,
+            "worker_cpu_s": ru.ru_utime + ru.ru_stime,
+            "largest_worker_peak_rss_kib": ru.ru_maxrss,
+            "candidate_relations": len(jobs),
+        },
+    )
+    print("RANKED", {h: len(rows) for h, rows in result.items()}, flush=True)
+
+
+if __name__ == "__main__":
+    main()
