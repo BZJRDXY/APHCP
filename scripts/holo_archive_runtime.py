@@ -117,7 +117,7 @@ class Archive:
                     condition.notify_all()
             yield slot
 
-    def request(self, url, kind, output, seconds, trace, *, headers=(), deadline=None, queue_deadline=None):
+    def request(self, url, kind, output, seconds, trace, *, headers=(), deadline=None, queue_deadline=None, max_bytes=None):
         if queue_deadline is not None and (kind != 'head' or deadline is not None):
             raise ValueError('Separate bounded admission is only supported for HEAD')
         parsed = urlsplit(url)
@@ -145,6 +145,10 @@ class Archive:
                        '--connect-timeout', f'{min(10, remaining):.3f}', '--output', str(output),
                        '--dump-header', '/dev/fd/'+str(header.fileno()), '--write-out', fmt,
                        '--header', 'Accept-Encoding: identity', '--user-agent', 'APHCP-fixed-archive/2']
+                if max_bytes is not None:
+                    if max_bytes <= 0:
+                        raise ValueError('Archive byte limit must be positive')
+                    cmd += ['--max-filesize', str(max_bytes)]
                 if kind == 'head':
                     cmd += ['--head']
                 for h in headers:

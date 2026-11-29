@@ -8,7 +8,9 @@ import apo_c_autopilot as auto
 import gemmi
 import numpy as np
 from apo_c_coordinate_screen import prepare
-from apo_c_pilot import now, read_json, write_json
+from apo_c_pilot import now, read_json, sha
+from apo_c_site_run import site_path, writer_lock
+from holo_archive_runtime import durable_json
 from scipy.spatial import cKDTree
 from verify_apo_c_autopilot import (
     atoms,
@@ -177,123 +179,149 @@ def independent_domain(holo, holo_path, candidate_path, proof):
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", type=Path)
-    parser.add_argument(
-        "--controls", type=Path, help="Independent review controls, used only after screening"
-    )
-    args = parser.parse_args()
-    root = args.run
-    rank = read_json(root / "ranking.json")
-    controls = read_json(args.controls) if args.controls else []
-    all_deliveries = []
-    audits = []
-    challenge = []
-    t = time.monotonic()
-    cpu = time.process_time()
-    start = now()
+def deliver_pair(root, sid, p):
+    site = site_path(root, sid)
+    folder, pth = site / "deliveries", site / "screen" / p
+    folder.mkdir(parents=True, exist_ok=True)
+    checked = folder / (p + ".verified.json")
+    fingerprint = sha(pth / "screen.json")
+    if checked.is_file():
+        prior = read_json(checked)
+        if prior["system_id"] != sid or prior["pdb"] != p:
+            raise ValueError("pair receipt belongs to another site")
+        if prior["screen_sha256"] == fingerprint:
+            for path, checksum in prior["file_sha256"].items():
+                if sha(Path(path)) != checksum:
+                    raise ValueError(f"verified file changed: {path}")
+            return prior
+    case, holo, prepared = prepare(root, sid)
+    h = case["pdb"]
+    records, audits, assets = [], [], {}
+    if not (folder / "holo.json").exists():
+        durable_json(folder / "holo.json", holo)
+    if read_json(pth / "screen.json")["system_id"] != sid:
+        raise ValueError("candidate decision belongs to another site")
+    evidence = read_json(pth / "evidence.json")
+    result = read_json(pth / "screen.json")
+    asset_record = folder / (p + ".evidence.json")
+    if asset_record.is_file() and read_json(asset_record).get("screen_sha256") == fingerprint:
+        evidence["materialized_assemblies"] = read_json(asset_record)["materialized_assemblies"]
+    else:
+        evidence["materialized_assemblies"] = auto.materialize_candidate(evidence, p, folder, 0)
+    evidence["screen_sha256"] = fingerprint
+    durable_json(asset_record, evidence)
+    row = {"pdb": p, "evidence_path": str(asset_record)}
+    delivered = auto.deliver_observations(case, holo, prepared, [row], folder)
+    if len(delivered) != len(result["copies"]):
+        raise ValueError("accepted copy omitted")
+    for v in delivered:
+        obs = v["apo_observation"]
+        cp = next(
+            c
+            for c in result["copies"]
+            if c["assembly"] == obs["assembly"] and c["instance"] == obs["instance"]
+        )
+        v.update(
+            geometry=cp["geometry"],
+            construct=cp["construct"],
+            resolution_A=cp["resolution_A"],
+            R_free=cp["R_free"],
+            scope="fixed experimental assembly/model/receptor copy, specified target site",
+        )
+        v["author_annotation"] = result["author_annotation"]
+        records.append(v)
+        checks = [
+            (
+                v["apo_original"]["path"],
+                v["apo_original"] | {"pdb": p},
+                obs["assembly"],
+                obs["model"],
+                v["apo_assembly"],
+                [],
+            ),
+            (
+                v["holo_original"],
+                {
+                    "pdb": h,
+                    "revision": holo["source_revision"],
+                    "sha256": holo["source_sha256"],
+                },
+                holo["identity"]["assembly"],
+                holo["model"],
+                v["holo_assembly"],
+                [c["id"] for c in holo["target_connections"]],
+            ),
+        ]
+        for src, md, asm, m, asset, links in checks:
+            if asset["path"] not in assets:
+                assets[asset["path"]] = audit_asset(src, md, asm, m, asset, links)
+        e, o = next(
+            (entity, raw)
+            for entity in evidence["entities"]
+            for raw in entity["assembly_observations"]
+            if raw.get("instance") == obs["instance"] and raw["assembly"] == obs["assembly"]
+        )
+        qc = check_observation(case, holo, evidence, e, o)
+        extra = real_site(case, holo, v["apo_original"]["path"], o)
+        measured = extra["local_ca_rmsd_independent_A"]
+        saved = cp["geometry"].get("pocket_after_pocket_fit_A")
+        same_measure = (measured is None and saved is None) or (
+            measured is not None and saved is not None and abs(measured - saved) < 0.0002
+        )
+        checks_ok = (
+            all(
+                qc[k]
+                for k in (
+                    "holo_site_matches_source",
+                    "candidate_site_observed_count_matches",
+                    "candidate_contact_set_and_distances_match",
+                )
+            )
+            and not extra["missing_or_different"]
+            and not extra["projected_ligand_clashes"]
+            and same_measure
+        )
+        if not checks_ok:
+            raise ValueError(f"geometry cross-check failed: {h} {p} {qc} {extra}")
+        audits.append(dict(holo=h, pdb=p, pass_all=checks_ok, **qc, **extra))
+    receipt = dict(system_id=sid, pdb=p, screen_sha256=fingerprint, records=records, audits=audits,
+                   assets=assets, file_sha256={f: sha(Path(f)) for f in (*assets, str(asset_record))}, verified_utc=now())
+    durable_json(checked, receipt)
+    return receipt
+
+
+def audit_run(root, controls):
+    rank = read_json(root / "site_ranking.json")
+    all_deliveries, site_entries, audits, challenge = [], [], [], []
+    samples = read_json(root / "sample.json")
+    pdbs = [entry["case"]["pdb"] for entry in samples]
+    if any(not c.get("system_id") and pdbs.count(c["holo"]) != 1 for c in controls):
+        raise ValueError("ambiguous control: supply its System ID")
+    t, cpu, start = time.monotonic(), time.process_time(), now()
     assets = {}
-    for entry in read_json(root / "sample.json"):
-        case, holo, prepared = prepare(root, entry["case"]["id"])
+    for entry in samples:
+        sid = entry["case"]["id"]
+        case, holo, prepared = prepare(root, sid)
         h = case["pdb"]
-        folder = root / "deliveries" / h
-        folder.mkdir(parents=True, exist_ok=True)
-        write_json(folder / "holo.json", holo)
+        folder = site_path(root, sid) / "deliveries"
+        durable_json(folder / "holo.json", holo)
         records = []
-        for spec in rank[h]:
+        for spec in rank[sid]:
             p = spec["pdb"]
-            pth = root / "screen" / h / p
-            evidence = read_json(pth / "evidence.json")
-            result = read_json(pth / "screen.json")
-            evidence["materialized_assemblies"] = auto.materialize_candidate(evidence, p, folder, 0)
-            asset_record = folder / (p + ".evidence.json")
-            write_json(asset_record, evidence)
-            row = {"pdb": p, "evidence_path": str(asset_record)}
-            delivered = auto.deliver_observations(case, holo, prepared, [row], folder)
-            if len(delivered) != len(result["copies"]):
-                raise ValueError("accepted copy omitted")
-            for v in delivered:
-                obs = v["apo_observation"]
-                cp = next(
-                    c
-                    for c in result["copies"]
-                    if c["assembly"] == obs["assembly"] and c["instance"] == obs["instance"]
-                )
-                v.update(
-                    rank=spec["rank"],
-                    tied_entries=spec["tie"],
-                    geometry=cp["geometry"],
-                    construct=cp["construct"],
-                    resolution_A=cp["resolution_A"],
-                    R_free=cp["R_free"],
-                    scope="fixed experimental assembly/model/receptor copy, specified target site",
-                )
-                v["author_annotation"] = result["author_annotation"]
-                records.append(v)
-                checks = [
-                    (
-                        v["apo_original"]["path"],
-                        v["apo_original"] | {"pdb": p},
-                        obs["assembly"],
-                        obs["model"],
-                        v["apo_assembly"],
-                        [],
-                    ),
-                    (
-                        v["holo_original"],
-                        {
-                            "pdb": h,
-                            "revision": holo["source_revision"],
-                            "sha256": holo["source_sha256"],
-                        },
-                        holo["identity"]["assembly"],
-                        holo["model"],
-                        v["holo_assembly"],
-                        [c["id"] for c in holo["target_connections"]],
-                    ),
-                ]
-                for src, md, asm, m, asset, links in checks:
-                    if asset["path"] not in assets:
-                        assets[asset["path"]] = audit_asset(src, md, asm, m, asset, links)
-                e, o = next(
-                    (entity, raw)
-                    for entity in evidence["entities"]
-                    for raw in entity["assembly_observations"]
-                    if raw.get("instance") == obs["instance"] and raw["assembly"] == obs["assembly"]
-                )
-                qc = check_observation(case, holo, evidence, e, o)
-                extra = real_site(case, holo, v["apo_original"]["path"], o)
-                measured = extra["local_ca_rmsd_independent_A"]
-                saved = cp["geometry"].get("pocket_after_pocket_fit_A")
-                same_measure = (measured is None and saved is None) or (
-                    measured is not None and saved is not None and abs(measured - saved) < 0.0002
-                )
-                checks_ok = (
-                    all(
-                        qc[k]
-                        for k in (
-                            "holo_site_matches_source",
-                            "candidate_site_observed_count_matches",
-                            "candidate_contact_set_and_distances_match",
-                        )
-                    )
-                    and not extra["missing_or_different"]
-                    and not extra["projected_ligand_clashes"]
-                    and same_measure
-                )
-                if not checks_ok:
-                    raise ValueError(f"geometry cross-check failed: {h} {p} {qc} {extra}")
-                audits.append(dict(holo=h, pdb=p, pass_all=checks_ok, **qc, **extra))
-            all_deliveries.append([h, p])
-        write_json(folder / "pairs.json", records)
-        for control in (c for c in controls if c["holo"] == h):
+            pair = deliver_pair(root, sid, p)
+            records.extend(dict(v, rank=spec["rank"], tied_entries=spec["tie"]) for v in pair["records"])
+            audits.extend(pair["audits"])
+            assets.update(pair["assets"])
+            site_entries.append([sid, p])
+            all_deliveries.append([h if pdbs.count(h) == 1 else sid, p])
+        durable_json(folder / "pairs.json", records)
+        for control in (c for c in controls if c.get("system_id") == sid or (not c.get("system_id") and c["holo"] == h)):
             p, expected = control["pdb"], control["expected"]
-            path = root / "screen" / h / p
+            path = site_path(root, sid) / "screen" / p
             res = read_json(path / "screen.json")
             if res["status"] == "EXCLUDE_DOMAIN" and expected == "EXCLUDE":
                 proof = read_json(path / "domain.json")
-                src = read_json(root / "sources.json")[p]["source"][0]
+                src = read_json(root / "resolved_sources.json" if (root / "resolved_sources.json").exists() else root / "sources.json")[p]["source"][0]
                 challenge.append(
                     dict(
                         holo=h,
@@ -327,7 +355,7 @@ def main():
             ):
                 raise ValueError("target occupancy control not reproduced")
             challenge.append(dict(holo=h, pdb=p, status=expected, geometry=extra, independent=qc))
-    write_json(
+    durable_json(
         root / "delivery_audit.json",
         dict(
             start=start,
@@ -335,12 +363,23 @@ def main():
             seconds=time.monotonic() - t,
             cpu_s=time.process_time() - cpu,
             entries=all_deliveries,
+            site_entries=site_entries,
             copies=audits,
             assembly_assets=list(assets.values()),
             controls=challenge,
         ),
     )
     print("VERIFIED", len(all_deliveries), len(audits), len(assets), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--controls", type=Path, help="Independent controls used only after screening")
+    args = parser.parse_args()
+    root = args.run.resolve()
+    with writer_lock(root / ".site-writer.lock"):
+        audit_run(root, read_json(args.controls) if args.controls else [])
 
 
 if __name__ == "__main__":

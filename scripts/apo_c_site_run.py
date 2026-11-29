@@ -1,0 +1,95 @@
+"""Frozen identities and on-disk layout for site-coordinate runs (Pro5000/Linux)."""
+from collections import Counter
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path
+import fcntl
+import hashlib
+import json
+import os
+import re
+
+from apo_c_pilot import read_json, sha, write_json
+
+
+def site_name(system_id):
+    if not re.fullmatch(r'holo:[A-Za-z0-9]+:[A-Za-z0-9_-]+', system_id):
+        raise ValueError(f'invalid Holo System ID: {system_id}')
+    return system_id.replace(':', '_')
+
+
+def site_path(root, system_id):
+    return root / 'by_site' / site_name(system_id)
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def route_path(root, case):
+    directory = root / 'queries'
+    file = directory / site_name(case['id']) / 'used.json'
+    return file if file.is_file() else directory / case['pdb'] / 'used.json'
+
+
+@contextmanager
+def writer_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+b') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def initialize(root, samples, meta, sources, prefilter):
+    sites = {}
+    counts = Counter(x['case']['pdb'] for x in samples)
+    for entry in samples:
+        case = entry['case']
+        key, pdb = case['id'], case['pdb']
+        if key in sites or key.split(':')[1] != pdb or case['identity']['pdb_id'] != pdb:
+            raise ValueError(f'duplicate or inconsistent target {key}')
+        route = read_json(route_path(root, case))
+        if route['holo'] != pdb or route['accession'] != entry['accession'] or route.get('system_id', key) != key:
+            raise ValueError(f'frozen query belongs to a different target: {key}')
+        if counts[pdb] > 1 and route_path(root, case).parent.name == pdb:
+            # Legacy queries can be shared only for the same mapped chain/ accession.
+            if not any(m['struct_asym_id'] == case['identity']['binding_instances'][0][1]
+                       for m in route['mapping']['mappings']):
+                raise ValueError(f'no frozen query for receptor chain in {key}')
+        sites[key] = dict(pdb=pdb, identity=case['identity'], qc=case['qc'], status=case['holo_status'],
+                          accession=entry['accession'], route_sha256=sha(route_path(root, case)))
+    frozen = {'sites': sites, 'metadata_sha256': digest(meta), 'source_manifest_sha256': digest(sources),
+              'prefilter_domain': prefilter, 'catalog': read_json(root / 'run.json')['catalog'],
+              'code_sha256': {name: sha(Path(__file__).with_name(name+'.py')) for name in
+                              ('apo_c_site_run', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
+                               'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'holo_archive_runtime',
+                               'verify_apo_c_coordinate_screen')}}
+    record = root / 'site_inputs.json'
+    if record.exists():
+        if read_json(record) != frozen:
+            raise ValueError('frozen inputs or program changed; use a new run')
+    else:
+        # Never adopt legacy output written without a full target key.
+        if any((root / n).exists() for n in ('screen','deliveries','ranking.json','delivery_audit.json')):
+            raise ValueError('existing run has no site identity manifest; replay into a fresh output')
+        write_json(record, frozen)
+    for key, spec in sites.items():
+        for name in ('screen', 'deliveries'):
+            dest = site_path(root, key) / name
+            dest.mkdir(parents=True, exist_ok=True)
+            # PDB-only convenience paths exist solely when that identifier is unambiguous.
+            if counts[spec['pdb']] == 1:
+                alias = root / name / spec['pdb']
+                alias.parent.mkdir(exist_ok=True)
+                if not alias.is_symlink():
+                    alias.symlink_to(os.path.relpath(dest, alias.parent), target_is_directory=True)
+                if alias.resolve() != dest.resolve():
+                    raise ValueError(f'incorrect site alias {alias}')
+    return counts
+
+
+@lru_cache(maxsize=64)
+def query(root, system_id):
+    entries = read_json(root / 'sample.json')
+    case = next(x['case'] for x in entries if x['case']['id'] == system_id)
+    return read_json(route_path(root, case))

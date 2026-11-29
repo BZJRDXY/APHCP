@@ -240,7 +240,8 @@ def fetch_candidate(run, pdb, origins, config, revision=None):
         rev, ident = f'{major}.{minor}', pdb.lower()
         url = (f'https://files-versioned.rcsb.org/pdb_versioned/data/entries/{ident[1:3]}/'
                f'pdb_0000{ident}/pdb_0000{ident}_xyz_v{major}-{minor}.cif.gz')
-        body, request = download_bounded(url, config['max_compressed_bytes'], config['download_deadline_seconds'])
+        transport = config.get('download_transport', download_bounded)
+        body, request = transport(url, config['max_compressed_bytes'], config['download_deadline_seconds'])
         block = gemmi.cif.read_string(gzip.decompress(body).decode('utf8')).sole_block()
         observed, first_date = apo_c_pair.revision(block, pdb)
         if observed != rev:
@@ -251,7 +252,7 @@ def fetch_candidate(run, pdb, origins, config, revision=None):
         if path.exists() and sha(path) != digest:
             raise ValueError('cached candidate original differs from download')
         if not path.exists():
-            path.write_bytes(body)
+            apo_c_pilot.publish_bytes(path, body)
         result = {'status': 'FETCHED', 'path': str(path), 'sha256': sha(path), 'bytes': path.stat().st_size,
                   'revision': rev, 'first_public_model_date': first_date, 'request': request, 'version_basis': basis}
         if not revision:

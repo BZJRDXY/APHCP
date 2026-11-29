@@ -7,6 +7,8 @@ revision manifests from the pilot. Each candidate is classified individually.
 from __future__ import annotations
 
 import argparse
+import os
+import tempfile
 import re
 import resource
 import time
@@ -15,6 +17,8 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import groupby
+from apo_c_site_run import initialize, query, site_path, writer_lock
+from holo_archive_runtime import durable_json
 from pathlib import Path
 
 import apo_c_autopilot as auto
@@ -131,6 +135,18 @@ def order_key(copy):
     )
 
 
+def alias_mappings(block, label, mappings):
+    # binding_instances[2] is the assembly operator. Entity identity is deposited per label_asym.
+    entity_ids = {str(e) for a, e in block.find("_struct_asym.", ["id", "entity_id"]) if a == label}
+    if len(entity_ids) != 1:
+        raise ValueError(f"Holo chain {label} has no unique deposited entity")
+    entity = entity_ids.pop()
+    rows = [m for m in mappings if m["struct_asym_id"] == label and str(m["entity_id"]) == entity]
+    if not rows:
+        raise ValueError(f"no SIFTS mapping for deposited chain {label} entity {entity}")
+    return rows
+
+
 @lru_cache(maxsize=12)
 def prepare(root, system_id):
     entry = next(x for x in read_json(root / "sample.json") if x["case"]["id"] == system_id)
@@ -140,18 +156,14 @@ def prepare(root, system_id):
     holo, prepared = auto.prepare_holo(case)
     if prepared is None:
         raise ValueError("Holo geometry unavailable")
-    route = read_json(root / "queries" / case["pdb"] / "used.json")
+    route = query(root, system_id)
     canonical = route["accession"]
     if canonical != entry["accession"]:
         raise ValueError("frozen and retrieved accessions differ")
     if canonical not in prepared[4]:
         alias = read_json(root / "identity" / f"{canonical}.json")
         binding = case["identity"]["binding_instances"][0]
-        records = [
-            m
-            for m in route["mapping"]["mappings"]
-            if m["struct_asym_id"] == binding[1] and str(m["entity_id"]) == str(binding[2])
-        ]
+        records = alias_mappings(prepared[0], binding[1], route["mapping"]["mappings"])
         covered = {
             n
             for m in records
@@ -168,6 +180,8 @@ def prepare(root, system_id):
             "deposited": prepared[4],
             "canonical": canonical,
             "receipt": alias["receipt"],
+            "entity_id": str(records[0]["entity_id"]),
+            "label_asym_id": binding[1],
             "site_span_in_sifts": sorted(prepared[3]),
         }
         # Exact per-residue correspondence is still checked on the structures.
@@ -252,10 +266,8 @@ def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
     }
 
 
-def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain=False):
+def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, out):
     case, holo, prepared = prepare(root, system_id)
-    out = root / "screen" / case["pdb"] / pdb
-    out.mkdir(parents=True, exist_ok=True)
     initial = time.monotonic()
     cpu = time.process_time()
     result = {
@@ -351,34 +363,115 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain=F
     result["cpu_s"] = time.process_time() - cpu
     result["wall_s"] = time.monotonic() - initial
     result["peak_worker_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    write_json(out / "screen.json", result)
-    return case["pdb"], pdb, result["status"]
+    return result
 
 
 def screen(job):
-    root, case_id, pdb, *other = job
-    holo = case_id.split(":")[1]
-    path = root / "screen" / holo / pdb
-    if (path / "screen.json").exists():
-        return (holo, pdb, read_json(path / "screen.json")["status"])
+    root, case_id, pdb = job[:3]
+    # A surviving worker from an interrupted controller may still finish this exact pair.
+    with writer_lock(site_path(root, case_id) / "attempts" / pdb / ".writer.lock"):
+        return screen_locked(job)
+
+
+def screen_locked(job):
+    root, case_id, pdb, entities, source, meta, prefilter = job
+    site = site_path(root, case_id)
+    location = site / "screen" / pdb
+    attempts = site / "attempts" / pdb
+    attempts.mkdir(parents=True, exist_ok=True)
+    fixed = source.get("source")
+    key = dict(system_id=case_id, pdb=pdb, revision=source["revision"],
+               source_sha256=fixed[1] if fixed else None, entities=sorted(entities), prefilter=prefilter)
+    if location.is_symlink():
+        prior = read_json(location / "screen.json")
+        if prior["system_id"] != case_id or prior["pdb"] != pdb:
+            raise ValueError(f"cached result does not belong to {case_id} {pdb}")
+        previous = prior["input"]
+        if any(previous[k] != v for k, v in key.items() if k != "source_sha256") or (
+            previous["source_sha256"] and previous["source_sha256"] != key["source_sha256"]
+        ):
+            raise ValueError(f"pinned input changed for {case_id} {pdb}")
+        if previous == key and prior["status"] != "TECHNICAL" and not prior.get("copy_technical_gaps"):
+            return case_id, pdb, prior["status"]
+    out = Path(tempfile.mkdtemp(prefix="attempt-", dir=attempts))
     try:
-        return examine(*job)
+        result = examine(*job, out)
     except Exception as ex:
-        path.mkdir(parents=True, exist_ok=True)
-        write_json(
-            path / "screen.json",
-            {
-                "holo": holo,
-                "system_id": case_id,
-                "pdb": pdb,
-                "status": "TECHNICAL",
-                "copies": [],
-                "reasons": ["MEASUREMENT_ERROR"],
-                "error": repr(ex),
-                "trace": traceback.format_exc(),
-            },
-        )
-        return holo, pdb, "TECHNICAL"
+        result = dict(holo=case_id.split(":")[1], system_id=case_id, pdb=pdb, status="TECHNICAL", copies=[],
+                      reasons=["MEASUREMENT_ERROR"], error=repr(ex), trace=traceback.format_exc())
+    result["input"] = key
+    write_json(out / "screen.json", result)
+    # A killed worker can leave an unpublished attempt. Only a complete attempt becomes current.
+    tmp = location.parent / ("." + pdb + "-" + out.name)
+    tmp.symlink_to(os.path.relpath(out, location.parent), target_is_directory=True)
+    os.replace(tmp, location)
+    return case_id, pdb, result["status"]
+
+
+def rank_sites(root, samples, counts):
+    result = {}
+    for sample in samples:
+        case = sample["case"]
+        sid = case["id"]
+        records = [read_json(p) for p in sorted((site_path(root, sid) / "screen").glob("*/screen.json"))]
+        if ({r["pdb"] for r in records} != set(query(root, sid)["entities"])
+                or any(r["system_id"] != sid for r in records)):
+            raise ValueError(f"incomplete or foreign screens for {sid}")
+        qualified = sorted((r for r in records if r["status"] == "PASS"),
+                           key=lambda r: (r["rank_components"], r["pdb"]))
+        ranked = []
+        for key, group in groupby(qualified, key=lambda r: r["rank_components"]):
+            tied = list(group)
+            rank = len(ranked) + 1
+            ranked.extend(dict(rank=rank, tie=len(tied), pdb=r["pdb"], key=key,
+                               best_copy=r["copies"][0]["instance"], best_assembly=r["copies"][0]["assembly"])
+                          for r in tied)
+        result[sid] = ranked
+    durable_json(root / "site_ranking.json", result)
+    durable_json(root / "ranking.json", {s.split(":")[1] if counts[s.split(":")[1]] == 1 else s: v
+                                         for s, v in result.items()})
+    return result
+
+
+def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30):
+    sources = read_json(root / "sources.json")
+    meta = read_json(root / "metadata.json")
+    samples = read_json(root / "sample.json")
+    counts = initialize(root, samples, meta, sources, prefilter)
+    jobs = []
+    start = now()
+    clock = time.monotonic()
+    for sample in samples:
+        sid = sample["case"]["id"]
+        for pdb, entities in sorted(query(root, sid)["entities"].items()):
+            jobs.append((root, sid, pdb, entities, sources[pdb], meta[pdb], prefilter))
+    if online:
+        from apo_c_site_fetch import screen_as_ready
+        screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for i, row in enumerate(pool.map(screen, jobs, chunksize=1), 1):
+                if i % 25 == 0:
+                    print(i, "/", len(jobs), row, flush=True)
+    finish = now()
+    screen_seconds = time.monotonic() - clock
+    t = time.monotonic()
+    result = rank_sites(root, samples, counts)
+    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+    durable_json(
+        root / "screen_cost.json",
+        {
+            "start": start,
+            "screen_finished": finish,
+            "screen_s": screen_seconds,
+            "ranking_s": time.monotonic() - t,
+            "workers": workers,
+            "worker_cpu_s": ru.ru_utime + ru.ru_stime,
+            "largest_worker_peak_rss_kib": ru.ru_maxrss,
+            "candidate_relations": len(jobs),
+        },
+    )
+    print("RANKED", {h: len(rows) for h, rows in result.items()}, flush=True)
 
 
 def main():
@@ -386,69 +479,17 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--prefilter-domain", action="store_true")
+    parser.add_argument("--fetch-missing", action="store_true", help="fetch missing frozen revisions and deliver ready pairs")
+    parser.add_argument("--fetch-workers", type=int, default=2)
+    parser.add_argument("--max-fetch-attempts", type=int, default=2, help="total per pinned file across resumes")
+    parser.add_argument("--fetch-deadline", type=float, default=30)
     args = parser.parse_args()
-    root = args.run
-    sources = read_json(root / "sources.json")
-    meta = read_json(root / "metadata.json")
-    jobs = []
-    start = now()
-    clock = time.monotonic()
-    for sample in read_json(root / "sample.json"):
-        case = sample["case"]
-        rows = read_json(root / "queries" / case["pdb"] / "used.json")["entities"]
-        for p, entities in sorted(rows.items()):
-            jobs.append((root, case["id"], p, entities, sources[p], meta[p], args.prefilter_domain))
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for i, row in enumerate(pool.map(screen, jobs, chunksize=1), 1):
-            if i % 25 == 0:
-                print(i, "/", len(jobs), row, flush=True)
-    finish = now()
-    screen_seconds = time.monotonic() - clock
-    t = time.monotonic()
-    result = {}
-    for sample in read_json(root / "sample.json"):
-        case = sample["case"]
-        paths = sorted((root / "screen" / case["pdb"]).glob("*/screen.json"))
-        records = [read_json(p) for p in paths]
-        assert {r["pdb"] for r in records} == set(
-            read_json(root / "queries" / case["pdb"] / "used.json")["entities"]
-        )
-        qualified = sorted(
-            (r for r in records if r["status"] == "PASS"),
-            key=lambda r: (r["rank_components"], r["pdb"]),
-        )
-        ranked = []
-        for key, group in groupby(qualified, key=lambda r: r["rank_components"]):
-            tied = list(group)
-            rank = len(ranked) + 1
-            ranked.extend(
-                dict(
-                    rank=rank,
-                    tie=len(tied),
-                    pdb=r["pdb"],
-                    key=key,
-                    best_copy=r["copies"][0]["instance"],
-                    best_assembly=r["copies"][0]["assembly"],
-                )
-                for r in tied
-            )
-        result[case["pdb"]] = ranked
-    write_json(root / "ranking.json", result)
-    ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-    write_json(
-        root / "screen_cost.json",
-        {
-            "start": start,
-            "screen_finished": finish,
-            "screen_s": screen_seconds,
-            "ranking_s": time.monotonic() - t,
-            "workers": args.workers,
-            "worker_cpu_s": ru.ru_utime + ru.ru_stime,
-            "largest_worker_peak_rss_kib": ru.ru_maxrss,
-            "candidate_relations": len(jobs),
-        },
-    )
-    print("RANKED", {h: len(rows) for h, rows in result.items()}, flush=True)
+    if min(args.workers, args.fetch_workers, args.max_fetch_attempts, args.fetch_deadline) <= 0:
+        parser.error("worker, request and time budgets must be positive")
+    root = args.run.resolve()
+    with writer_lock(root / ".site-writer.lock"):
+        run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
+                   args.max_fetch_attempts, args.fetch_deadline)
 
 
 if __name__ == "__main__":

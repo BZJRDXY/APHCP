@@ -516,6 +516,34 @@ def apo_coordinate_site_section(root, source):
             f"were outside the single-model X-ray pilot scope. The mixed sample measures pilot yield.\n\n")
 
 
+def apo_site_recovery_section(root, source):
+    data, _ = receipt(root, source)
+    regression = data['regression']
+    cold = data['cold']
+    first = cold['first_run']
+    transfers = [row for rows in cold['per_file_requests'].values() for row in rows]
+    successes = sum(row['exit_code'] == 0 and row['http_status'] == 200 for row in transfers)
+    require({r['status'] for r in data['two_site']} == {'PASS', 'EXCLUDE'}
+            and len({r['system_id'] for r in data['two_site']}) == 2
+            and data['interrupt']['full_id_ranks_equal_after_reorder_and_restart']
+            and data['interrupt']['exit_code'] == -9 and data['interrupt']['first_site_reused']
+            and sum(regression['by_status'].values()) == regression['relations']
+            and regression['by_status']['PASS'] == regression['pairs']
+            and regression['all_assembly_hashes_equal'] and regression['rank_and_all_copies_equal']
+            and first['cumulative_gets'] == len(transfers) and first['cumulative_body_bytes'] == sum(
+                row['bytes_received'] for row in transfers)
+            and successes == cold['archive_get_successes'] == first['distinct_pinned_files'] - first['snapshot_hits']
+            and cold['resume_added_gets'] == 0 and not first['sources_still_missing']
+            and cold['first_pairs_before_slow_completed'] and cold['original_hashes_match_reference'],
+            'Site identity, recovery, or pinned retrieval evidence does not reconcile')
+    return (f"On {utc(data['verified_utc'])[:10]}, two sites on one Holo retained different decisions "
+            "after reversing their order and after a forced process stop. The ten-site replay matched "
+            f"all **{regression['relations']}** prior decisions and **{regression['assembly_files']}** assembly hashes. "
+            f"A separate fixed-input retrieval check read **{first['cumulative_body_bytes']:,}** response-body "
+            f"bytes for **{successes}** missing originals. Repeating the check made zero additional archive GETs. "
+            "These are engineering controls. First-pair recall on new targets requires an independent test.\n\n")
+
+
 def render(root: Path, current_runtime: str):
     require(SHA.fullmatch(current_runtime), 'Invalid current public runtime fingerprint')
     src = json.loads((root / SOURCES).read_text(encoding='utf-8-sig'))
@@ -595,6 +623,8 @@ def render(root: Path, current_runtime: str):
         apo += apo_publisher_entry_section(root, src['apo_publisher_entry'])
     if src.get('apo_coordinate_site_pilot'):
         apo += apo_coordinate_site_section(root, src['apo_coordinate_site_pilot'])
+    if src.get('apo_site_recovery'):
+        apo += apo_site_recovery_section(root, src['apo_site_recovery'])
     pending = '\n'.join(f'- {PENDING[k]}' for k in src['open_review']) or '- None listed in this snapshot.'
     return f'''# APHCP public verification snapshot
 
