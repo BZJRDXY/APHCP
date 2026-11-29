@@ -17,7 +17,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import groupby
-from apo_c_site_run import initialize, query, site_path, writer_lock
+from apo_c_site_run import initialize, query, site_path, writer_lock, outside_xray_scope
 from holo_archive_runtime import durable_json
 from pathlib import Path
 
@@ -189,13 +189,51 @@ def prepare(root, system_id):
     return case, holo, prepared
 
 
-def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
-    """Prove that every matching construct is wholly outside the Holo site.
+def entity_outside_site(block, accession, footprint, ent, entity_rows, refs):
+    """An exclusion requires a complete, unambiguous deposited mapping on every chain."""
+    coverage = []
+    entity_acc = {
+        str(refs["pdbx_db_accession"][i])
+        for i, key in enumerate(refs.get("entity_id", []))
+        if str(key) == ent and str(refs["db_name"][i]).upper() in {"UNP", "UNIPROT"}
+    }
+    if entity_acc != {accession}:
+        return None
+    indices = [i for i, key in enumerate(entity_rows.get("entity_id", [])) if str(key) == ent]
+    if len(indices) != 1:
+        return None
+    i = indices[0]
+    chain_list = str(entity_rows["pdbx_strand_id"][i] or "").split(",")
+    sequence = "".join(str(entity_rows["pdbx_seq_one_letter_code_can"][i] or "").split())
+    if not sequence or not sequence.isalpha() or not chain_list:
+        return None
+    positions = set(range(1, len(sequence) + 1))
+    for ch in chain_list:
+        author = ch.strip()
+        segments = pair.reference_segments(block, accession, author)
+        if not segments or any(j < i or i < 1 or k < 1 or j - i != l - k for i, j, k, l in segments):
+            return None
+        ref = pair.reference_positions(block, accession, author)
+        tags = pair.deposited_tag_positions(block, accession, author)
+        if not ref or not positions <= ref.keys() | tags or not ref.keys() <= positions:
+            return None
+        if any(min(ref) <= n <= max(ref) for n in positions - ref.keys()):
+            return None
+        if footprint.intersection(ref.values()):
+            return None
+        coverage.append(
+            {
+                "entity": ent,
+                "author_chain": author,
+                "length": len(sequence),
+                "expression_tag_or_initiator_positions": sorted(positions - ref.keys()),
+                "reference_segments": segments,
+            }
+        )
+    return coverage
 
-    An incomplete annotation, ambiguous mapping or an unexplained sequence end
-    leaves the candidate for the coordinate screen. Only annotated expression
-    tags and initiating residues may fall outside an otherwise complete map.
-    """
+
+def entity_domain_proof(holo, prepared, pdb, entity_ids, source):
     if len(prepared[4]) != 1:
         return None
     accession = prepared[4][0]
@@ -215,45 +253,13 @@ def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
         raise ValueError("candidate source differs from its fixed revision")
     entity_rows = block.get_mmcif_category("_entity_poly.")
     refs = block.get_mmcif_category("_struct_ref.")
-    coverage = []
+    coverage, excluded = [], []
     for identifier in entity_ids:
-        ent = identifier.split("_")[-1]
-        entity_acc = {
-            str(refs["pdbx_db_accession"][i])
-            for i, key in enumerate(refs.get("entity_id", []))
-            if str(key) == ent and str(refs["db_name"][i]).upper() in {"UNP", "UNIPROT"}
-        }
-        if entity_acc != {accession}:
-            return None
-        indices = [i for i, key in enumerate(entity_rows.get("entity_id", [])) if str(key) == ent]
-        if len(indices) != 1:
-            return None
-        i = indices[0]
-        chain_list = str(entity_rows["pdbx_strand_id"][i] or "").split(",")
-        sequence = "".join(str(entity_rows["pdbx_seq_one_letter_code_can"][i] or "").split())
-        if not sequence or not sequence.isalpha() or not chain_list:
-            return None
-        positions = set(range(1, len(sequence) + 1))
-        for ch in chain_list:
-            author = ch.strip()
-            ref = pair.reference_positions(block, accession, author)
-            tags = pair.deposited_tag_positions(block, accession, author)
-            if not ref or not positions <= ref.keys() | tags or not ref.keys() <= positions:
-                return None
-            if any(min(ref) <= n <= max(ref) for n in positions - ref.keys()):
-                return None
-            if footprint.intersection(ref.values()):
-                return None
-            coverage.append(
-                {
-                    "entity": ent,
-                    "author_chain": author,
-                    "length": len(sequence),
-                    "expression_tag_or_initiator_positions": sorted(positions - ref.keys()),
-                    "reference_segments": pair.reference_segments(block, accession, author),
-                }
-            )
-    if not coverage:
+        matched = entity_outside_site(block, accession, footprint, identifier.split("_")[-1], entity_rows, refs)
+        if matched:
+            excluded.append(identifier)
+            coverage.extend(matched)
+    if not excluded:
         return None
     return {
         "pdb": pdb,
@@ -263,37 +269,49 @@ def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
         "revision": version,
         "holo_site_uniprot": sorted(footprint),
         "candidate_chains": coverage,
+        "disjoint_entities": excluded,
     }
 
 
+def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
+    """Whole-entry predicate retained for callers auditing historical receipts."""
+    proof = entity_domain_proof(holo, prepared, pdb, entity_ids, source)
+    return proof if proof and set(proof["disjoint_entities"]) == set(entity_ids) else None
+
+
 def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, out):
-    case, holo, prepared = prepare(root, system_id)
     initial = time.monotonic()
     cpu = time.process_time()
     result = {
-        "holo": case["pdb"],
+        "holo": system_id.split(":")[1],
         "system_id": system_id,
         "pdb": pdb,
         "entities": entities,
         "copies": [],
     }
-    methods = [x["method"] for x in metadata.get("exptl") or []]
-    if methods and "X-RAY DIFFRACTION" not in methods:
+    methods = [row.get("method") for row in metadata.get("exptl") or [] if row]
+    relevant = list(entities)
+    if outside_xray_scope(metadata):
         result.update(status="SCOPE", reasons=["METHOD_OUTSIDE_THIS_XRAY_PILOT"])
-    elif not source["source"]:
+    elif not source.get("source"):
         result.update(status="TECHNICAL", reasons=["PINNED_ORIGINAL_UNAVAILABLE"])
-    elif prefilter_domain and (
-        proof := disjoint_reference_domain(holo, prepared, pdb, entities, source)
-    ):
-        write_json(out / "domain.json", proof)
-        result.update(status="EXCLUDE_DOMAIN", reasons=["TARGET_DOMAIN_ABSENT_FROM_CONSTRUCT"])
     else:
+        case, holo, prepared = prepare(root, system_id)
+        proof = entity_domain_proof(holo, prepared, pdb, entities, source) if prefilter_domain else None
+        if proof:
+            write_json(out / "domain.json", proof)
+            relevant = [e for e in entities if e not in proof["disjoint_entities"]]
+            result["disjoint_entities"] = proof["disjoint_entities"]
+        result["receptor_entities"] = relevant
+        if not relevant:
+            result.update(status="EXCLUDE_DOMAIN", reasons=["TARGET_DOMAIN_ABSENT_FROM_CONSTRUCT"])
+    if "status" not in result:
         cfg = {
             "max_compressed_bytes": 20000000,
             "max_asymmetric_unit_atoms": 200000,
             "max_assembly_instances": 128,
         }
-        origins = {"RCSB": {"source_rows": [{"entity": x} for x in entities]}}
+        origins = {"RCSB": {"source_rows": [{"entity": x} for x in relevant]}}
         fixed = (source["revision"], tuple(source["source"]), source["origin"], source["receipt"])
         ev = auto.inspect_candidate(root, case, prepared, pdb, origins, cfg, original=fixed)
         decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True)
@@ -348,7 +366,7 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
             "REVIEW": "REVIEW",
         }[status]
         if result["status"] == "EXCLUDE" and (
-            unknown_entity or len(ev.get("entities", [])) != len(entities)
+            unknown_entity or {pdb + "_" + str(e["entity_id"]) for e in ev.get("entities", [])} != set(relevant)
         ):
             result["status"] = "REVIEW"
             reasons["UNASSESSED_MATCHING_ENTITY"] += 1
@@ -433,7 +451,7 @@ def rank_sites(root, samples, counts):
     return result
 
 
-def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30):
+def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30, cache_runs=None, cache_before=None):
     sources = read_json(root / "sources.json")
     meta = read_json(root / "metadata.json")
     samples = read_json(root / "sample.json")
@@ -447,7 +465,7 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
             jobs.append((root, sid, pdb, entities, sources[pdb], meta[pdb], prefilter))
     if online:
         from apo_c_site_fetch import screen_as_ready
-        screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline)
+        screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline, cache_runs, cache_before)
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             for i, row in enumerate(pool.map(screen, jobs, chunksize=1), 1):
@@ -483,13 +501,15 @@ def main():
     parser.add_argument("--fetch-workers", type=int, default=2)
     parser.add_argument("--max-fetch-attempts", type=int, default=2, help="total per pinned file across resumes")
     parser.add_argument("--fetch-deadline", type=float, default=30)
+    parser.add_argument("--apo-cache-runs", type=Path, help="sibling Apo run collection (default: parent of this run)")
+    parser.add_argument("--apo-cache-before", type=float, help="latest receipt mtime (Unix seconds), for historical cost replay")
     args = parser.parse_args()
     if min(args.workers, args.fetch_workers, args.max_fetch_attempts, args.fetch_deadline) <= 0:
         parser.error("worker, request and time budgets must be positive")
     root = args.run.resolve()
     with writer_lock(root / ".site-writer.lock"):
         run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
-                   args.max_fetch_attempts, args.fetch_deadline)
+                   args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before)
 
 
 if __name__ == "__main__":

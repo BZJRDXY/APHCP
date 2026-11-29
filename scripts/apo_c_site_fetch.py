@@ -1,21 +1,20 @@
 """Resolve pinned originals once per run and screen each target as its file becomes available."""
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
-from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import re
 import time
 
-import gemmi
 from apo_c_autopilot import DownloadBudgetExceeded, fetch_candidate
-from apo_c_pair import revision as original_revision
+from apo_c_site_sources import check_original, from_history, history_index
+from apo_c_site_run import outside_xray_scope
 from apo_c_pilot import next_attempt, now, read_json, sha, write_json
 from holo_archive_runtime import Archive, durable_json
 
 
-def fetch_one(root, pin, archive, limit, deadline):
+def fetch_one(root, pin, archive, limit, deadline, receipts=()):
     pdb, rev = pin['pdb'], pin['revision']
     if not re.fullmatch('[A-Z0-9]{4}', pdb) or not re.fullmatch(r'\d+\.\d+', rev):
         raise ValueError('invalid frozen archive identity')
@@ -24,10 +23,9 @@ def fetch_one(root, pin, archive, limit, deadline):
     proof = store / 'source.json'
 
     def check(source):
-        path, checksum, size, observed = source['source']
-        if (observed != rev or Path(path).stat().st_size != size or sha(Path(path)) != checksum or
-                original_revision(gemmi.cif.read(path).sole_block(), pdb)[0] != rev):
-            raise ValueError(f'fixed original changed: {pdb} v{rev}')
+        check_original(pin, source['source'])
+        if source.get('origin') == 'historical_apo_fetch' and sha(Path(source['receipt'])) != source['receipt_sha256']:
+            raise ValueError(f'historical receipt changed for {pdb}')
         return source
 
     if pin.get('source'):
@@ -39,6 +37,8 @@ def fetch_one(root, pin, archive, limit, deadline):
     # The FETCHED receipt can survive a stop before the source manifest is published.
     def adopt(receipt):
         row = read_json(receipt)
+        if row.get('status') != 'FETCHED' or row.get('revision') != rev:
+            raise ValueError(f'incorrect fetch receipt for {pdb} v{rev}')
         source = dict(pin, source=[row['path'],row['sha256'],row['bytes'],rev],
                       origin='archive_download',receipt=str(receipt))
         if pin.get('expected_sha256') and pin['expected_sha256'] != row['sha256']:
@@ -47,12 +47,21 @@ def fetch_one(root, pin, archive, limit, deadline):
         write_json(proof, source)
         return source
 
+    permanent = None
     for history in sorted(store.glob('attempt-*/fetch/' + key)):
         old = read_json(history)
         if old['status'] == 'FETCHED':
             return adopt(history)
         if old.get('permanent') or old.get('request', {}).get('http_status') in (404, 410):
-            return dict(pin, source=None, origin='fetch_incomplete', receipt=str(store))
+            permanent = history
+    cached, rejected = from_history(pin, receipts)
+    if rejected:
+        durable_json(store / 'rejected_cache.json', rejected)
+    if cached:
+        write_json(proof, cached)
+        return cached
+    if permanent:
+        return dict(pin, source=None, origin='fetch_incomplete', receipt=str(permanent))
     used = len(list(store.glob('attempt-*/started.json')))
     for number in range(used + 1, limit + 1):
         attempt = store / f'attempt-{number:03d}'
@@ -94,7 +103,7 @@ def fetch_one(root, pin, archive, limit, deadline):
     return dict(pin, source=None, origin='fetch_incomplete', receipt=str(store))
 
 
-def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline):
+def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None):
     from apo_c_coordinate_screen import screen
     from verify_apo_c_coordinate_screen import deliver_pair
     clock = time.monotonic()
@@ -103,7 +112,9 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline):
     for job in jobs:
         relations[job[2]].append(job)
     archive = Archive(root / 'fetch_slots', fetch_workers + 1, 1)
-    resolve = partial(fetch_one, root, archive=archive, limit=limit, deadline=deadline)
+    wanted = {pdb: rows[0][4]['revision'] for pdb, rows in relations.items()
+              if not rows[0][4].get('source') and not outside_xray_scope(rows[0][5])}
+    historical = history_index(cache_runs or root.parent, wanted, root, cache_before)
     resolved, first, delivered = {}, {}, []
     # Use separate workers for network and coordinates. Never wait for one slow fetch to start other screens.
     with (ProcessPoolExecutor(workers, mp_context=get_context('spawn')) as measurements,
@@ -114,10 +125,16 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline):
         for pdb, rows in relations.items():
             pin = rows[0][4]
             metadata = rows[0][5]['rcsb_accession_info']
-            if pin['pdb'] != pdb or pin['revision'] != f"{metadata['major_revision']}.{metadata['minor_revision']}":
+            if rows[0][5].get('rcsb_id', pdb) != pdb or pin['pdb'] != pdb or pin['revision'] != f"{metadata['major_revision']}.{metadata['minor_revision']}":
                 raise ValueError(f'metadata revision disagrees with frozen source: {pdb}')
+            if outside_xray_scope(rows[0][5]):
+                resolved[pdb] = dict(pin, source=None, origin='method_outside_scope', receipt=None)
+                for row in rows:
+                    pending[measurements.submit(screen, (*row[:4], resolved[pdb], *row[5:]))] = ('screen', pdb)
+                continue
             executor = cached_files if pin.get('source') else networking
-            pending[executor.submit(resolve, pin)] = ('source', pdb)
+            future = executor.submit(fetch_one, root, pin, archive, limit, deadline, historical.get(pdb, ()))
+            pending[future] = ('source', pdb)
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
@@ -143,7 +160,9 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline):
         cumulative_gets=sum(bool(t.get('http_started')) for t in transfers),
         cumulative_body_bytes=sum(t.get('bytes_received',0) for t in transfers),
         interrupted_attempts_with_unknown_traffic=len(attempts_started)-len(transfers),
-        sources_still_missing=sorted(p for p,s in resolved.items() if not s['source']),
+        method_skips=sorted(p for p,s in resolved.items() if s['origin']=='method_outside_scope'),
+        historical_cache_hits=sorted(p for p,s in resolved.items() if s['origin']=='historical_apo_fetch'),
+        sources_still_missing=sorted(p for p,s in resolved.items() if not s['source'] and s['origin']!='method_outside_scope'),
         verified_pairs=delivered, first_by_site=first)
     write_json(next_attempt(root / 'cost_history' / 'source_delivery_cost.json'), cost)
     durable_json(root / 'source_delivery_cost.json', cost)

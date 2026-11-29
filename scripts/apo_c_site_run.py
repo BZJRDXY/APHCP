@@ -12,6 +12,18 @@ import re
 from apo_c_pilot import read_json, sha, write_json
 
 
+# Explicit wwPDB _exptl.method values. A missing or unfamiliar method needs the original.
+_NON_XRAY = {'ELECTRON CRYSTALLOGRAPHY', 'ELECTRON MICROSCOPY', 'EPR', 'FIBER DIFFRACTION',
+             'FLUORESCENCE TRANSFER', 'INFRARED SPECTROSCOPY', 'NEUTRON DIFFRACTION',
+             'POWDER DIFFRACTION', 'SOLID-STATE NMR', 'SOLUTION NMR', 'SOLUTION SCATTERING', 'THEORETICAL MODEL'}
+
+
+def outside_xray_scope(metadata):
+    """Only skip when all reported methods are explicit and none is X-ray diffraction."""
+    methods = [str((row or {}).get('method') or '').strip().upper() for row in metadata.get('exptl') or []]
+    return bool(methods) and all(m in _NON_XRAY for m in methods)
+
+
 def site_name(system_id):
     if not re.fullmatch(r'holo:[A-Za-z0-9]+:[A-Za-z0-9_-]+', system_id):
         raise ValueError(f'invalid Holo System ID: {system_id}')
@@ -62,7 +74,7 @@ def initialize(root, samples, meta, sources, prefilter):
               'prefilter_domain': prefilter, 'catalog': read_json(root / 'run.json')['catalog'],
               'code_sha256': {name: sha(Path(__file__).with_name(name+'.py')) for name in
                               ('apo_c_site_run', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
-                               'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'holo_archive_runtime',
+                               'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
                                'verify_apo_c_coordinate_screen')}}
     record = root / 'site_inputs.json'
     if record.exists():
