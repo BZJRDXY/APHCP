@@ -565,6 +565,30 @@ def materialize_candidate(evidence, pdb, directory, limit):
     return assets
 
 
+def other_copy_site_notes(pdb, selected, observations):
+    """Describe a confirmed occupied peer of the delivered receptor in the same model."""
+    notes = []
+    for peer in observations:
+        decision = peer.get('decision', {})
+        if (peer.get('model') != selected['model'] or decision.get('status') != 'SCIENTIFIC_EXCLUSION'
+                or decision.get('site_observation', {}).get('status') != 'OCCUPIED'):
+            continue
+        # An alternative assembly annotation may reuse the same deposited chain.
+        if peer['label_asym'] == selected['label_asym'] and (
+                peer['assembly'] != selected['assembly'] or peer['instance'] == selected['instance']):
+            continue
+        components = sorted({item['component'] for item in decision.get('occupied_subsites', [])})
+        if components:
+            peer_id = {key: peer[key] for key in ('assembly', 'model', 'instance', 'label_asym', 'author_chain')}
+            notes.append({
+                'kind': 'OTHER_COPY_TARGET_SITE_OCCUPIED', 'occupied_copy': peer_id, 'components': components,
+                'text': (f"{pdb} 的 {selected['author_chain']} 链（组装体 {selected['assembly']}，副本 {selected['instance']}）"
+                         f"目标口袋可见，未见竞争占据。同一份结构的 {peer['author_chain']} 链"
+                         f"（组装体 {peer['assembly']}，副本 {peer['instance']}）对应口袋有 {'、'.join(components)}。"),
+            })
+    return notes
+
+
 def deliver_observations(case, holo, prepared, candidates, directory):
     deliveries = []
     holo_asset = None
@@ -574,8 +598,8 @@ def deliver_observations(case, holo, prepared, candidates, directory):
         if not scientific.get('delivery_eligible'):
             continue
         assemblies = {a['assembly']: a for a in evidence['materialized_assemblies']}
-        accepted = [o for e in evidence['entities'] for o in e['assembly_observations']
-                    if o['decision']['delivery_eligible']]
+        accepted = [(obs, entity['assembly_observations']) for entity in evidence['entities']
+                    for obs in entity['assembly_observations'] if obs['decision']['delivery_eligible']]
         if holo_asset is None:
             path = directory / 'holo_full_assembly.cif'
             attempt = 1
@@ -590,11 +614,11 @@ def deliver_observations(case, holo, prepared, candidates, directory):
             if sha(path) != qc['sha256']:
                 raise ValueError('delivered Holo assembly differs from readback')
             holo_asset = {'path': str(path), 'qc': qc}
-        for assembly_id in {o['assembly'] for o in accepted}:
+        for assembly_id in {o['assembly'] for o, _ in accepted}:
             assembly = assemblies[assembly_id]
             if sha(Path(assembly['path'])) != assembly['qc']['sha256']:
                 raise ValueError('delivered Apo assembly differs from readback')
-        for obs in accepted:
+        for obs, same_entity in accepted:
             deliveries.append({
                 'system_id': case['id'], 'candidate': row['pdb'], 'role_evidence': scientific['holo_target_role'],
                 'holo_identity': holo['identity'], 'holo_original': holo['source'], 'holo_assembly': holo_asset,
@@ -602,6 +626,7 @@ def deliver_observations(case, holo, prepared, candidates, directory):
                 'apo_observation': {k: obs[k] for k in ('model', 'instance', 'label_asym', 'author_chain', 'assembly')},
                 'holo_target_members': holo['target_members'], 'mapped_site': obs['mapped_site'],
                 'assessment': obs['decision'], 'candidate_experiment': scientific['candidate_experiment'],
+                'site_context_notes': other_copy_site_notes(row['pdb'], obs, same_entity),
                 'candidate_evidence': row['evidence_path']})
     return deliveries
 
