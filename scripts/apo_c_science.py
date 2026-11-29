@@ -512,6 +512,32 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo
                 [r['holo_label_seq'] for r in obs['mapped_site']], cres, op, site_coords)}
 
 
+
+def exact_sequence_identity_fallback(entity, observation, facts, missing):
+    """Use coordinate-backed exact sequence identity when chain SIFTS is absent.
+
+    This is intentionally narrow. It requires exact aligned sequence identity,
+    no mismatches, a fully observed mapped target site, and only terminal
+    construct differences outside the observed site. A UniProt accession alone
+    never activates this path.
+    """
+    alignment = entity.get('sequence_alignment') or {}
+    if alignment.get('identity_on_aligned_positions') != 1.0:
+        return False
+    if alignment.get('mismatches') or not alignment.get('paired_positions'):
+        return False
+    if missing or observation.get('status') != 'ACTUAL_CONTACTS_MEASURED':
+        return False
+    construct = facts.get('construct_comparison') or {}
+    if construct.get('status') not in {'IDENTICAL', 'TERMINAL_ONLY_OUTSIDE_OBSERVED_SITE'}:
+        return False
+    return all(
+        row.get('same_residue_component')
+        and row.get('observed_positive_heavy_atoms')
+        and not row.get('missing_relative_holo_heavy_atoms')
+        for row in observation.get('mapped_site') or []
+    )
+
 def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False):
     rule = COORDINATE_SITE_RULE if coordinate_site else RULE
     if evidence['status'] != 'SOURCE_AND_ENTITY_READ':
@@ -557,14 +583,20 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
                 observations.append(obs)
                 continue
             identity = len(entity.get('common_uniprot', [])) == 1
+            identity_basis = 'UNRESOLVED'
             if 'sifts_chain_mappings' in entity:
                 identity = identity and any(m['struct_asym_id'] == obs['label_asym'] for rows in
                                            entity['sifts_chain_mappings'].values() for m in rows)
+            if identity:
+                identity_basis = 'SIFTS_CHAIN'
             facts = inspect_observation(obs, hgeom, structure, block, entity['sequence_alignment'],
                                         holo_metal_context=holo_metal_context)
             missing = [row['holo_label_seq'] for row in obs['mapped_site']
                        if not row.get('observed_positive_heavy_atoms') or
                        not row.get('same_residue_component') or row.get('missing_relative_holo_heavy_atoms')]
+            if not identity and exact_sequence_identity_fallback(entity, obs, facts, missing):
+                identity = True
+                identity_basis = 'EXACT_SEQUENCE_FALLBACK'
             reasons = []
             if not identity:
                 reasons.append('IDENTITY_NOT_RESOLVED_FOR_CHAIN')
@@ -622,6 +654,7 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             else:
                 status = 'REVIEW' if reasons else 'SUPPORTED_RESEARCH_PAIR'
             obs['decision'] = {'status': status, 'reasons': reasons,
+                               'identity_basis': identity_basis,
                                'unknown_holo_positions': missing, 'delivery_eligible': status == 'SUPPORTED_RESEARCH_PAIR',
                                'experimental_state': experimental['status'],
                                'site_observation': {'status': site_status, 'observed_model': obs['model'],
