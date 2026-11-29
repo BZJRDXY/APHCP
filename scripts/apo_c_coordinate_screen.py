@@ -452,6 +452,10 @@ def rank_sites(root, samples, counts):
 
 
 def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30, cache_runs=None, cache_before=None):
+    if online:
+        # Check the complete worker/export bundle before creating run state.
+        from apo_c_site_fetch import validate_online_bundle
+        validate_online_bundle()
     sources = read_json(root / "sources.json")
     meta = read_json(root / "metadata.json")
     samples = read_json(root / "sample.json")

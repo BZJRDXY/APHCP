@@ -544,6 +544,35 @@ def apo_site_recovery_section(root, source):
             "These are engineering controls. First-pair recall on new targets requires an independent test.\n\n")
 
 
+def apo_training_panel_section(root, source):
+    report, _ = receipt(root, source)
+    runs = report['runs']
+    baseline, replay = runs['c'], runs['e']
+    stats = replay['counts']
+    n = count(stats['sites'])
+    keys = ('pairs', 'copies', 'assets', 'ranks')
+    groups = report['groups'].values()
+    require(n and report['shared_keys_verified'] is True
+            and sum(count(g['n']) for g in groups) == n
+            and sum(count(g['any_apo']) for g in groups) == stats['any_apo']
+            and sum(count(g['ref_pdb']) for g in groups) == stats['ref_pdb']
+            and sum(count(g['ref_chain']) for g in groups) == stats['ref_chain']
+            and 0 <= stats['ref_chain'] <= stats['ref_pdb'] <= min(stats['any_apo'], stats['searched']) <= n
+            and all(runs[x]['counts'] == stats for x in ('c', 'd'))
+            and all(SHA.fullmatch(replay['keys_sha256'][k]) and
+                    all(runs[x]['keys_sha256'][k] == replay['keys_sha256'][k] for x in ('c', 'd')) for k in keys),
+            'Training panel outcomes or replay identities disagree')
+    cold = baseline['costs']
+    return (f"On 2026-11-30 (Asia/Shanghai), a prespecified panel of **{n}** single-chain Holo sites from "
+            f"CryptoBench and Apo2Mol training sets yielded a coordinate-verified site Apo for **{stats['any_apo']}/{n}** sites. "
+            f"The reference PDB was retrieved for **{stats['searched']}/{n}**, delivered for **{stats['ref_pdb']}/{n}**, "
+            f"and delivered on the named chain for **{stats['ref_chain']}/{n}**. All three runs agreed on "
+            f"**{stats['pairs']}** accepted site–PDB pairs, **{stats['copies']}** chain copies, ranks and assembly hashes. "
+            f"The first run used **{count(cold['coordinate_gets'])}** archive GETs "
+            f"(**{count(cold['coordinate_body_bytes']):,}** response-body bytes). The deliberately enriched sample "
+            "measures recovery on these sites.\n\n")
+
+
 def render(root: Path, current_runtime: str):
     require(SHA.fullmatch(current_runtime), 'Invalid current public runtime fingerprint')
     src = json.loads((root / SOURCES).read_text(encoding='utf-8-sig'))
@@ -625,6 +654,8 @@ def render(root: Path, current_runtime: str):
         apo += apo_coordinate_site_section(root, src['apo_coordinate_site_pilot'])
     if src.get('apo_site_recovery'):
         apo += apo_site_recovery_section(root, src['apo_site_recovery'])
+    if src.get('apo_training_panel'):
+        apo += apo_training_panel_section(root, src['apo_training_panel'])
     pending = '\n'.join(f'- {PENDING[k]}' for k in src['open_review']) or '- None listed in this snapshot.'
     return f'''# APHCP public verification snapshot
 

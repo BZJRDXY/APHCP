@@ -14,7 +14,7 @@ from apo_c_pilot import next_attempt, now, read_json, sha, write_json
 from holo_archive_runtime import Archive, durable_json
 
 
-def fetch_one(root, pin, archive, limit, deadline, receipts=()):
+def fetch_one(root, pin, archive, limit, deadline, receipts=(), *, cache_only=False):
     pdb, rev = pin['pdb'], pin['revision']
     if not re.fullmatch('[A-Z0-9]{4}', pdb) or not re.fullmatch(r'\d+\.\d+', rev):
         raise ValueError('invalid frozen archive identity')
@@ -62,6 +62,9 @@ def fetch_one(root, pin, archive, limit, deadline, receipts=()):
         return cached
     if permanent:
         return dict(pin, source=None, origin='fetch_incomplete', receipt=str(permanent))
+    if cache_only:
+        # A rejected or stale cache entry may still be recoverable from the pinned archive.
+        return None
     used = len(list(store.glob('attempt-*/started.json')))
     for number in range(used + 1, limit + 1):
         attempt = store / f'attempt-{number:03d}'
@@ -103,9 +106,24 @@ def fetch_one(root, pin, archive, limit, deadline, receipts=()):
     return dict(pin, source=None, origin='fetch_incomplete', receipt=str(store))
 
 
+def validate_online_bundle():
+    """Fail before writing a run when the online screening bundle is incomplete."""
+    try:
+        from apo_c_coordinate_screen import screen
+        from verify_apo_c_coordinate_screen import deliver_pair
+    except (ImportError, AttributeError) as error:
+        raise RuntimeError(
+            "online Apo screening bundle is incomplete: "
+            "apo_c_coordinate_screen.screen and "
+            "verify_apo_c_coordinate_screen.deliver_pair are required"
+        ) from error
+    if not callable(screen) or not callable(deliver_pair):
+        raise RuntimeError("online Apo screening bundle exports are not callable")
+    return screen, deliver_pair
+
+
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None):
-    from apo_c_coordinate_screen import screen
-    from verify_apo_c_coordinate_screen import deliver_pair
+    screen, deliver_pair = validate_online_bundle()
     clock = time.monotonic()
     start = now()
     relations = defaultdict(list)
@@ -132,15 +150,26 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 for row in rows:
                     pending[measurements.submit(screen, (*row[:4], resolved[pdb], *row[5:]))] = ('screen', pdb)
                 continue
-            executor = cached_files if pin.get('source') else networking
-            future = executor.submit(fetch_one, root, pin, archive, limit, deadline, historical.get(pdb, ()))
+            receipts = historical.get(pdb, ())
+            store = root / 'pinned_fetch' / (pdb + '-v' + pin['revision'])
+            if pin.get('source') or receipts or store.is_dir():
+                future = cached_files.submit(fetch_one, root, pin, archive, limit, deadline,
+                                             receipts, cache_only=True)
+            else:
+                future = networking.submit(fetch_one, root, pin, archive, limit, deadline)
             pending[future] = ('source', pdb)
         while pending:
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
                 kind, pdb = pending.pop(future)
                 if kind == 'source':
-                    resolved[pdb] = future.result()
+                    source = future.result()
+                    if source is None:
+                        pin = relations[pdb][0][4]
+                        download = networking.submit(fetch_one, root, pin, archive, limit, deadline)
+                        pending[download] = ('source', pdb)
+                        continue
+                    resolved[pdb] = source
                     for row in relations[pdb]:
                         pending[measurements.submit(screen, (*row[:4], resolved[pdb], *row[5:]))] = ('screen', pdb)
                 else:
@@ -162,6 +191,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
         interrupted_attempts_with_unknown_traffic=len(attempts_started)-len(transfers),
         method_skips=sorted(p for p,s in resolved.items() if s['origin']=='method_outside_scope'),
         historical_cache_hits=sorted(p for p,s in resolved.items() if s['origin']=='historical_apo_fetch'),
+        historical_archive_hits=sorted(p for p,s in resolved.items() if s['origin']=='historical_archive_source'),
         sources_still_missing=sorted(p for p,s in resolved.items() if not s['source'] and s['origin']!='method_outside_scope'),
         verified_pairs=delivered, first_by_site=first)
     write_json(next_attempt(root / 'cost_history' / 'source_delivery_cost.json'), cost)

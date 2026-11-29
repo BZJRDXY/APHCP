@@ -128,9 +128,20 @@ def sequence_map(query, target):
 def reference_segments(block, accession, author_chain):
     rows = block.find('_struct_ref_seq.', ['pdbx_db_accession', 'pdbx_strand_id', 'seq_align_beg', 'seq_align_end',
                                          'db_align_beg', 'db_align_end'])
+    # Depositors may give a canonical accession but number db_align_beg/end in
+    # a named isoform. Those offsets cannot establish canonical domain absence.
+    refs = block.get_mmcif_category('_struct_ref.')
+    isoform_ids = {str(ref_id) for ref_id, acc, isoform in zip(
+        refs.get('id', ()), refs.get('pdbx_db_accession', ()), refs.get('pdbx_db_isoform', ()))
+        if acc == accession and isoform not in (None, False, '', '.', '?', accession)}
+    ref_ids = block.get_mmcif_category('_struct_ref_seq.').get('ref_id', ()) if isoform_ids else ()
+    canonical_ids = {str(ref_id) for ref_id, acc in zip(refs.get('id', ()), refs.get('pdbx_db_accession', ()))
+                     if acc == accession and str(ref_id) not in isoform_ids}
     ranges = []
-    for row in rows:
+    for index, row in enumerate(rows):
         acc, chains, *positions = [gemmi.cif.as_string(v) for v in row]
+        if isoform_ids and (index >= len(ref_ids) or str(ref_ids[index]) not in canonical_ids):
+            continue
         if acc == accession and author_chain in (x.strip() for x in chains.split(',')) and all(p.isdecimal() for p in positions):
             ranges.append(tuple(map(int, positions)))
     return ranges

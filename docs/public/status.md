@@ -2,7 +2,7 @@
 
 Generated during GitHub synchronization from accepted local receipts. The dates below are **evidence dates**, not the time this page was generated. This snapshot describes inventory and unpublished staging; it is not a dataset release or a live service status.
 
-Public runtime fingerprint (SHA-256): `6ac10cce86cbf8ac9ff27817e3533289cadc4436b871cc1b6ff93c9e17c5f77c`
+Public runtime fingerprint (SHA-256): `bfcb1f174bafe524f196c6e3838e8e4ebd06807446d8e6d44b7b2c100de8d19b`
 
 ## M1 · Metadata inventory
 
@@ -114,6 +114,8 @@ On 2026-11-28, a subsequent test supplied only Holo inputs for **2** previously 
 On 2026-11-29 (Asia/Shanghai), a mixed control and stratified pilot screened **408** experimental PDB candidates for **10** Holo targets from a historical set of 940 distinct Holo PDB entries. Structural screening delivered **10** target–Apo pairs across **5** targets. Every accepted copy was independently read back (12 copies). 56 entries lacked the target domain, 252 had modeled site occupancy, 82 remained unresolved, and 8 were outside the single-model X-ray pilot scope. The mixed sample measures pilot yield.
 
 On 2026-11-29, two sites on one Holo retained different decisions after reversing their order and after a forced process stop. The ten-site replay matched all **408** prior decisions and **19** assembly hashes. A separate fixed-input retrieval check read **1,012,877** response-body bytes for **2** missing originals. Repeating the check made zero additional archive GETs. These are engineering controls. First-pair recall on new targets requires an independent test.
+
+On 2026-11-30 (Asia/Shanghai), a prespecified panel of **50** single-chain Holo sites from CryptoBench and Apo2Mol training sets yielded a coordinate-verified site Apo for **30/50** sites. The reference PDB was retrieved for **49/50**, delivered for **12/50**, and delivered on the named chain for **10/50**. All three runs agreed on **516** accepted site–PDB pairs, **896** chain copies, ranks and assembly hashes. The first run used **915** archive GETs (**169,037,125** response-body bytes). The deliberately enriched sample measures recovery on these sites.
 
 ## Open review
 

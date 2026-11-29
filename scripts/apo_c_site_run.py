@@ -21,7 +21,11 @@ _NON_XRAY = {'ELECTRON CRYSTALLOGRAPHY', 'ELECTRON MICROSCOPY', 'EPR', 'FIBER DI
 def outside_xray_scope(metadata):
     """Only skip when all reported methods are explicit and none is X-ray diffraction."""
     methods = [str((row or {}).get('method') or '').strip().upper() for row in metadata.get('exptl') or []]
-    return bool(methods) and all(m in _NON_XRAY for m in methods)
+    if methods:
+        return all(m in _NON_XRAY for m in methods)
+    entry = metadata.get('rcsb_entry_info') or {}
+    return (str(entry.get('structure_determination_methodology')).lower() == 'integrative'
+            and str(entry.get('experimental_method')).lower() == 'integrative')
 
 
 def site_name(system_id):

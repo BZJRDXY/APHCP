@@ -57,6 +57,9 @@ def from_history(pin, receipts):
                 original = [row['path'], row['sha256'], row['bytes'], row['revision']]
                 origin = 'historical_apo_fetch'
             elif row.get('identity', {}).get('revision') == pin['revision'] and row.get('relative_path'):
+                if (row.get('status') != 'PASS' or row.get('gzip_crc') != 'PASS'
+                        or row['identity'].get('pdb_id') != pin['pdb'] or row.get('observed_revision') != pin['revision']):
+                    continue
                 path = receipt.parent.parent / row['relative_path']
                 original = [str(path), row['sha256'], row['bytes'], row['identity']['revision']]
                 origin = 'historical_archive_source'
