@@ -2,7 +2,7 @@
 
 Generated during GitHub synchronization from accepted local receipts. The dates below are **evidence dates**, not the time this page was generated. This snapshot describes inventory and unpublished staging; it is not a dataset release or a live service status.
 
-Public runtime fingerprint (SHA-256): `b7c6bc1d3db6b60de07e742f9d8bba2d98b80fb6adf43f4422d88e5397a9ea26`
+Public runtime fingerprint (SHA-256): `8734559cff00eabb44a0f7a2c3760df0c73896b1aa8235ca688d5d9f5550de5a`
 
 ## M1 · Metadata inventory
 

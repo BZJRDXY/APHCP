@@ -8,11 +8,12 @@ from scipy.spatial import cKDTree
 
 from apo_c_literature import deposited_apo
 from apo_c_pair import align_coordinates, reference_segments
-from apo_c_triplet_regression import positive_heavy, residue_index
+from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
 from holo_source_mapping import assembly_instances, connection_edges, observed_endpoint
 
 
 RULE = 'single-chain-observed-site-v6'
+COORDINATE_SITE_RULE = 'single-chain-coordinate-site-v2'
 STANDARD = set('ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL'.split())
 
 
@@ -184,6 +185,85 @@ def site_metal_coordination(edges, assembly, instance, residues):
     return records
 
 
+def component_key(row):
+    return row['instance'], row['author_chain'], row['author_seq'], row['component']
+
+
+def component_rows(assembly, component):
+    instance, author, number, ccd = component_key(component)
+    return [(chain, residue) for chain, residue in assembly[instance][2]
+            if chain == author and str(residue.seqid) == number and residue.name == ccd]
+
+
+def deposited_metal_shell(block, edges, assembly, metal, receptor, positions, target=None):
+    if not metal['is_metal'] or metal['occupancy'] != 1:
+        return None
+    rows = component_rows(assembly, metal)
+    if (len(rows) != 1 or len(rows[0][1]) != 1 or rows[0][1].entity_type != gemmi.EntityType.NonPolymer
+            or ccd_heavy_atoms(block, metal['component']) != [metal['atom']]):
+        return None
+
+    # Resolve from the ion so contacts to water, target, or other partners are included.
+    links = site_metal_coordination(edges, assembly, metal['instance'], rows)
+    donors, target_linked = set(), False
+    for link in links:
+        if link['status'] != 'COORDINATION_OBSERVED' or link['site_atoms'][0] != metal:
+            return None
+        partner = link['partner_atoms'][0]
+        if partner['instance'] == receptor and partner['label_seq'] in positions:
+            donors.add((positions[partner['label_seq']], partner['component'], partner['atom'], partner['element']))
+        elif target is not None and component_key(partner) == component_key(target):
+            target_linked = True
+        elif partner['component'] not in {'HOH', 'DOD'} or partner['element'] != 'O':
+            return None
+
+    if len({d[0] for d in donors}) < 2 or (target is not None and not target_linked):
+        return None
+    return {'metal': metal, 'mapped_protein_donors': sorted(donors), 'connections': links}
+
+
+def retained_site_metal(contact, fit, projected, block, edges, assembly, obs, metal_links, holo_context):
+    if fit is None or fit[2] > 1 or not projected or contact['kind'] != 'single_atom':
+        return None
+    member, probe, _ = projected[0]
+    metal = next((link['partner_atoms'][0] for link in metal_links
+                  if link['status'] == 'COORDINATION_OBSERVED'
+                  and component_key(link['partner_atoms'][0]) == component_key(contact)), None)
+    if metal is None:
+        return None
+    distance_to_target = float(probe.query(metal['xyz'])[0])
+    if distance_to_target <= 2:
+        return None
+    site_map = {r['candidate_label_seq']: r['holo_label_seq'] for r in obs['mapped_site']
+                if r['candidate_label_seq'] is not None}
+    candidate = deposited_metal_shell(block, edges, assembly, metal, obs['instance'], site_map)
+    if candidate is None:
+        return None
+
+    hblock, hs, holo = holo_context
+    h_assembly = assembly_instances(hs, str(holo['identity']['assembly']), hs[0], include_water=True)
+    h_edges = list(connection_edges(hblock))
+    h_positions = {p: p for p in site_map.values()}
+    target_links = site_metal_coordination(h_edges, h_assembly, member['instance'], component_rows(h_assembly, member))
+    matches = {}
+    for link in target_links:
+        if link['status'] != 'COORDINATION_OBSERVED':
+            continue
+        h_metal = link['partner_atoms'][0]
+        if any(h_metal[k] != metal[k] for k in ('component', 'element', 'atom')):
+            continue
+        original = deposited_metal_shell(hblock, h_edges, h_assembly, h_metal,
+                                         holo['binding_instance'], h_positions, target=member)
+        if original is None or original['mapped_protein_donors'] != candidate['mapped_protein_donors']:
+            continue
+        displacement = float(np.linalg.norm(np.asarray(h_metal['xyz']) @ fit[0] + fit[1] - metal['xyz']))
+        if displacement <= 1:
+            matches[component_key(h_metal)] = {'holo': original, 'candidate': candidate,
+                                              'metal_displacement_after_local_fit_A': round(displacement, 4),
+                                              'distance_to_locally_aligned_target_A': round(distance_to_target, 4)}
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
 def domain_conflict(holo, hblock, block, entity, observation):
     common = entity.get('common_uniprot', [])
     if len(common) != 1 or entity.get('site_residues_covered_by_construct_sequence') != 0:
@@ -268,7 +348,7 @@ def compare_construct(alignment, hres, hop, holo_site, cres, op, site_coords):
     return record | {'status': 'TERMINAL_ONLY_OUTSIDE_OBSERVED_SITE'}
 
 
-def inspect_observation(obs, holo_geometry, structure, block, alignment):
+def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo_metal_context=None):
     hop, hres, members, holo_altlocs = holo_geometry
     assembly = assembly_instances(structure, str(obs['assembly']), structure[0], include_water=True)
     op, label, rows = assembly[obs['instance']]
@@ -301,14 +381,15 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment):
     linked_site = []
     positions = {str(r['author_seq']) for r in obs['mapped_site'] if 'author_seq' in r}
     label_positions = {str(r['candidate_label_seq']) for r in obs['mapped_site'] if r['candidate_label_seq'] is not None}
-    for edge in connection_edges(block):
+    edges = list(connection_edges(block))
+    for edge in edges:
         if edge['kind'] == 'covale' and any(end['label_asym'] == label and
                 (str(end['label_seq']) in label_positions or str(end['auth_seq']) +
                  str(end.get('insertion') or '').replace('?', '').replace('.', '') in positions)
                 for end in edge['ends']):
             linked_site.append(edge)
     metal_links = site_metal_coordination(
-        connection_edges(block), assembly, obs['instance'],
+        edges, assembly, obs['instance'],
         [cres[n] for n in {row['candidate_label_seq'] for row in obs['mapped_site']} if n in cres])
     contacts = obs['actual_component_contacts'].get('nonwater', [])
     near = [c for c in contacts if c['atoms_within_4A_of_mapped_site'] > 0]
@@ -368,13 +449,17 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment):
             unresolved.append(contact)
             continue
         atoms = [a for a in positive_heavy(partners[0], c_op) if not a['altloc']]
-        from apo_c_triplet_regression import ccd_heavy_atoms
         expected = ccd_heavy_atoms(block, contact['component'])
         if any(c['connection']['ends'][1-c['site_endpoint']]['label_asym'] == contact['label_asym']
                and c['connection']['ends'][1-c['site_endpoint']]['ccd'] == contact['component']
                and str(c['connection']['ends'][1-c['site_endpoint']]['auth_seq']) == str(partners[0].seqid.num)
                for c in metal_links):
-            unresolved.append(contact | {'basis': 'DEPOSITED_SITE_COORDINATION'})
+            retained = None if holo_metal_context is None else retained_site_metal(
+                contact, fit, projected, block, edges, assembly, obs, metal_links, holo_metal_context)
+            if retained is None:
+                unresolved.append(contact | {'basis': 'DEPOSITED_SITE_COORDINATION'})
+            else:
+                companions.append(contact | {'basis': 'MATCHED_DEPOSITED_METAL_COFACTOR', 'coordination': retained})
             continue
         if (len(atoms) == 1 and expected == [atoms[0]['name']]
                 and fit and fit[2] <= 1 and projected
@@ -428,9 +513,10 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment):
 
 
 def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False):
+    rule = COORDINATE_SITE_RULE if coordinate_site else RULE
     if evidence['status'] != 'SOURCE_AND_ENTITY_READ':
         technical = evidence['status'] not in {'SOURCE_ENTITY_NOT_RESOLVED', 'SOURCE_REVISION_CONFLICT_REQUIRES_REVIEW'}
-        return {'rule': 'single-chain-coordinate-site-v1' if coordinate_site else RULE, 'status': 'TECHNICAL_GAP' if technical else 'REVIEW', 'reasons': [evidence['status']],
+        return {'rule': rule, 'status': 'TECHNICAL_GAP' if technical else 'REVIEW', 'reasons': [evidence['status']],
                 'candidate_experiment': {'status': 'NOT_ASSESSED'}, 'delivery_eligible': False}
     hblock, hs, _, _, _ = prepared
     block = gemmi.cif.read(evidence['candidate_source']['path']).sole_block()
@@ -446,6 +532,8 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
                        and len(members[0]['observed_heavy_atoms']) >= 3
                        and not holo['external_covalent_connections'])
     complete_target = ordinary_target and members[0]['missing_ccd_heavy_atom_names'] == []
+    holo_metal_context = (hblock, hs, holo) if coordinate_site and complete_target and any(
+        edge['kind'] == 'metalc' for edge in holo['target_connections']) else None
     target_alt = any(a['altloc'] for m in members for a in m['observed_heavy_atoms'])
     target_alt_complete = all(complete_altlocs(m['observed_heavy_atoms'],
                                               set(m['observed_heavy_atom_names'])) for m in members)
@@ -472,7 +560,8 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             if 'sifts_chain_mappings' in entity:
                 identity = identity and any(m['struct_asym_id'] == obs['label_asym'] for rows in
                                            entity['sifts_chain_mappings'].values() for m in rows)
-            facts = inspect_observation(obs, hgeom, structure, block, entity['sequence_alignment'])
+            facts = inspect_observation(obs, hgeom, structure, block, entity['sequence_alignment'],
+                                        holo_metal_context=holo_metal_context)
             missing = [row['holo_label_seq'] for row in obs['mapped_site']
                        if not row.get('observed_positive_heavy_atoms') or
                        not row.get('same_residue_component') or row.get('missing_relative_holo_heavy_atoms')]
@@ -501,7 +590,12 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
                                 if row.get('component') or not coordinate_site)
             if facts['covalent_site_links'] or modified_site:
                 reasons.append('SITE_MODIFICATION_OR_COVALENT_CONTEXT')
-            if facts['site_metal_coordination']:
+            retained_metals = {component_key(row) for row in facts['noncompetitive_companions']
+                               if row['basis'] == 'MATCHED_DEPOSITED_METAL_COFACTOR'}
+            unresolved_metal = any(link['status'] != 'COORDINATION_OBSERVED'
+                                   or component_key(link['partner_atoms'][0]) not in retained_metals
+                                   for link in facts['site_metal_coordination'])
+            if unresolved_metal:
                 reasons.append('SITE_METAL_COORDINATION_REQUIRES_REVIEW')
             if facts['unresolved_nonwater_contacts']:
                 reasons.append('NONWATER_CONTACT_IN_MAPPED_SITE')
@@ -514,7 +608,7 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             site_status = ('OCCUPIED' if facts['occupied_subsites'] else
                            'INCOMPLETE' if missing or not complete_target else
                             'UNRESOLVED' if (not identity or altloc_pending
-                               or facts['unresolved_nonwater_contacts'] or facts['site_metal_coordination']
+                               or facts['unresolved_nonwater_contacts'] or unresolved_metal
                                or facts['covalent_site_links'] or facts['zero_occupancy_nearby_components']
                                or modified_site) else
                            'OBSERVED_NO_COMPETING_OCCUPANCY')
@@ -568,7 +662,7 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
         status = 'TECHNICAL_GAP'
     else:
         status = 'REVIEW'
-    return {'rule': 'single-chain-coordinate-site-v1' if coordinate_site else RULE, 'status': status, 'candidate_experiment': experimental, 'holo_target_role': binding_role,
+    return {'rule': rule, 'status': status, 'candidate_experiment': experimental, 'holo_target_role': binding_role,
             'delivery_eligible': status == 'SUPPORTED_RESEARCH_PAIR',
             'candidate_model_scope': {'deposited': models, 'inspected': models[:1], 'unexamined': models[1:]},
             'observation_states': states,
