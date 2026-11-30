@@ -138,12 +138,20 @@ def initial_samples(args):
             pdb, status, system_path, error = found
             evidence = json.loads(error)
             ident = evidence['identity']
-            assets = db.execute('SELECT a.uri,a.sha256,a.bytes FROM asset_file a '
-                                'JOIN entry_version v ON v.id=a.entry_version_id '
-                                "WHERE v.pdb_id=? AND v.revision=? AND a.sha256=? AND a.uri LIKE '%.cif.gz'",
-                                (pdb, ident['revision'], ident['source_sha256'])).fetchall()
+            ref = (evidence.get('files') or {}).get('source_mmcif') or {}
+            referenced = Path(ref.get('path') or '')
+            source_record = 'sealed_observation_source_mmcif'
+            if (ident.get('pdb_id') == pdb and ref.get('sha256') == ident['source_sha256']
+                    and referenced.name.endswith('.cif.gz') and referenced.is_file()
+                    and sha(referenced) == ident['source_sha256']):
+                assets = [(str(referenced), ref['sha256'], referenced.stat().st_size)]
+            else:
+                source_record = 'sealed_catalog_asset_file'
+                assets = db.execute('SELECT a.uri,a.sha256,a.bytes FROM asset_file a '
+                                    'JOIN entry_version v ON v.id=a.entry_version_id '
+                                    "WHERE v.pdb_id=? AND v.revision=? AND a.sha256=? AND a.uri LIKE '%.cif.gz'",
+                                    (pdb, ident['revision'], ident['source_sha256'])).fetchall()
             assets = [a for a in assets if Path(a[0]).is_file()]
-            source_record = 'sealed_catalog_asset_file'
             if not assets:
                 # Some inherited observations retain a source proof in their original Run
                 # even though asset_file has no matching row. Require that proof and hash.
@@ -162,7 +170,7 @@ def initial_samples(args):
             if not assets or not Path(system_path).is_file():
                 raise ValueError(f'missing fixed source or system for {spec["id"]}')
             raw = assets[0]
-            if sha(Path(raw[0])) != ident['source_sha256']:
+            if source_record != 'sealed_observation_source_mmcif' and sha(Path(raw[0])) != ident['source_sha256']:
                 raise ValueError(f'raw source checksum differs for {spec["id"]}')
             rows.append({'id': spec['id'], 'split': spec['split'], 'question': spec['question'],
                          'pdb': pdb, 'holo_status': status, 'identity': ident, 'qc': evidence.get('qc'),

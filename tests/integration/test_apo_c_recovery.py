@@ -36,6 +36,38 @@ _pdbx_audit_revision_history.revision_date
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_sealed_observation_uses_verified_locator_and_recovers_from_stale_copy(self):
+        from apo_c_pilot import initial_samples, read_json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dbpath, spec = root/'catalog.sqlite', root/'spec.json'
+            original, duplicate = root/'test.cif.gz', root/'archived.cif.gz'
+            original.write_bytes(fixed_cif(1))
+            duplicate.write_bytes(original.read_bytes())
+            digest = sha(original)
+            system = root/'system.cif'
+            system.touch()
+            identity = dict(pdb_id='1ABC', revision='1.1', source_sha256=digest)
+            evidence = dict(identity=identity, files=dict(source_mmcif=dict(path=str(original), sha256=digest)))
+            spec.write_text(json.dumps({'samples':[dict(id='target', split='holdout', question='site?')]}))
+            def launch(name):
+                run = root/name
+                initial_samples(SimpleNamespace(samples=spec, run=run, catalog=dbpath, index=root))
+                return read_json(run/'samples.json')[0]
+            with sqlite3.connect(dbpath) as db:
+                db.execute('CREATE TABLE run_item(object_id,stage,output_uri,status,pdb_id,error_message,updated_at,run_id)')
+                db.execute('INSERT INTO run_item VALUES (?,?,?,?,?,?,?,?)',
+                           ('target','STRUCTURE_OBSERVATION',str(system),'REGISTERED','1ABC',json.dumps(evidence),1,1))
+                db.commit()
+                self.assertEqual(launch('direct')['source_uri'], str(original))
+                original.write_bytes(b'stale')
+                db.execute('CREATE TABLE asset_file(uri,sha256,bytes,entry_version_id)')
+                db.execute('CREATE TABLE entry_version(id,pdb_id,revision)')
+                db.execute('INSERT INTO entry_version VALUES (1,"1ABC","1.1")')
+                db.execute('INSERT INTO asset_file VALUES (?,?,?,1)', (str(duplicate),digest,duplicate.stat().st_size))
+                db.commit()
+                self.assertEqual(launch('recovered')['source_uri'], str(duplicate))
+
     def test_concurrent_chain_mapping_has_one_complete_response(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
