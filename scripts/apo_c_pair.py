@@ -184,6 +184,31 @@ def exact_aligned_span(query, target, alignment, holo_start, candidate_start, co
 
 def tagged_end_alignment(query, target, alignment, holo_reference, candidate_reference, site, holo_tags, candidate_tags):
     """Align identical reference cores when all extra residues are depositor-tagged ends."""
+    if holo_reference and candidate_reference and set(holo_reference.values()) != set(candidate_reference.values()):
+        # Only complete, contiguous deposited reference spans and explicitly annotated tags.
+        bounds = []
+        for seq, ref, tags in ((query, holo_reference, holo_tags), (target, candidate_reference, candidate_tags)):
+            labels = sorted(ref)
+            start, end = labels[0], labels[-1]
+            native = [ref[k] for k in labels]
+            if (labels != list(range(start, end + 1)) or native != list(range(native[0], native[-1] + 1))
+                    or end > len(seq) or set(range(1, len(seq)+1)) - set(labels) - tags):
+                return None
+            bounds.append((native[0], native[-1]))
+        lo = max(b[0] for b in bounds)
+        hi = min(b[1] for b in bounds)
+        count = hi - lo + 1
+        if count <= 0:
+            return None
+        a = min(holo_reference) + lo - bounds[0][0]
+        b = min(candidate_reference) + lo - bounds[1][0]
+        if not set(site) <= set(range(a, a + count)) or query[a-1:a-1+count] != target[b-1:b-1+count]:
+            return None
+        mapping, corrected = exact_aligned_span(query, target, alignment, a, b, count,
+                                                'EXACT_SHARED_NATIVE_CORE', count)
+        corrected['native_ranges'] = dict(holo=bounds[0], candidate=bounds[1], shared=(lo, hi))
+        corrected['expression_tag_positions'] = dict(holo=sorted(holo_tags), candidate=sorted(candidate_tags))
+        return mapping, corrected
     if not holo_reference or len(holo_reference) != len(candidate_reference) or not set(site) <= holo_reference.keys():
         return None
     count = len(holo_reference)

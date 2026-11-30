@@ -6,11 +6,49 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-from apo_c_pair import align_coordinates, sequence_map
+from apo_c_pair import align_coordinates, sequence_map, tagged_end_alignment
 from apo_c_pilot import parse_ahoj_table, relevant_uniprot
 
 
 class ApoPilotCoreTests(unittest.TestCase):
+    def test_annotated_native_overlap_is_site_scoped(self):
+        common = list('ACDEFGHIKLMNPQRSTVWY' * 3)
+        h, c = list('HHM') + common, list('G') + common
+        hr = {i: i + 97 for i in range(3, len(h) + 1)}
+        cr = {i: i + 99 for i in range(2, len(c) + 1)}
+        def match(chain, site, tags):
+            return tagged_end_alignment(h, chain, {}, hr, cr, site, {1, 2}, tags)
+        mapping, alignment = match(c, [4, 12], {1})
+        self.assertEqual(mapping[4], 2)
+        self.assertEqual(alignment['native_ranges']['shared'], (101, 160))
+        self.assertIsNone(match(c, [3], {1}))
+        self.assertIsNone(match(c, [4], set()))
+        self.assertIsNone(match(c[:-1] + ['X'], [4], {1}))
+
+    def test_native_interval_allows_measured_site_only_with_clear_terminal_context(self):
+        import gemmi
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from apo_c_science import compare_construct
+
+        shared = {'unaligned_holo_positions': [1], 'unaligned_candidate_positions': [],
+                  'identity_on_aligned_positions': 1.0, 'query_length': 3, 'candidate_length': 2,
+                  'native_ranges': {'holo': [9, 11], 'candidate': [10, 11], 'shared': [10, 11]},
+                  'expression_tag_positions': {'holo': [], 'candidate': []}}
+        site = SimpleNamespace(point=[0., 0., 0.])
+        end = SimpleNamespace(point=[12., 0., 0.])
+        partner = SimpleNamespace(point=[13., 0., 0.], entity_type=gemmi.EntityType.Polymer)
+        copies = {'holo': ({'2.B': (None, 'B', [('B', partner)])}, '1.A'), 'candidate': ({}, '1.A')}
+        with patch('apo_c_science.positive_heavy', side_effect=lambda r, op: [{'xyz': r.point}]):
+            result = compare_construct(shared, {1: ('A', end), 2: ('A', site)}, None,
+                                       [2], {}, None, [site.point], copies)
+            self.assertEqual(result['basis'], 'TERMINAL_RESIDUES_CONTACT_ASSEMBLY_PARTNER')
+            self.assertEqual(result['holo_terminal_interface_copies'], ['2.B'])
+            self.assertEqual(result['status'], 'UNRESOLVED')
+            missing = compare_construct(shared, {2: ('A', site)}, None, [2], {}, None, [site.point], copies)
+            self.assertEqual(missing['holo_visible_terminal_positions'], [])
+            self.assertEqual(missing['scope'], 'observable_site_with_terminal_construct_difference')
+
     def test_alignment_retains_insertion_and_deletion_positions(self):
         mapping, metrics = sequence_map(list('ACD'), list('AXCD'))
         self.assertEqual(mapping, {1: 1, 2: 3, 3: 4})

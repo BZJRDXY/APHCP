@@ -68,17 +68,34 @@ def read_json(path):
 def cache_get(run, name, url, params=None, timeout=25, accepted=(200, 204), validate=None):
     """Cache successful responses and their request evidence; failures remain explicit."""
     base = run / 'http' / name
+    if base.with_suffix('.json').is_file():
+        # A published receipt is immutable and its body was committed first.
+        return _cached_response(base, accepted, validate)
+    # The response body and receipt are a single transaction shared by workers.
+    from apo_c_site_run import writer_lock
+    with writer_lock(base.with_suffix('.lock')):
+        return _cache_get_locked(base, url, params, timeout, accepted, validate)
+
+
+def _cached_response(base, accepted, validate):
     body, meta = base.with_suffix('.gz'), base.with_suffix('.json')
-    if body.exists() and meta.exists():
-        with gzip.open(body, 'rb') as f:
-            payload, info = f.read(), read_json(meta)
-        if info['status'] not in accepted:
-            raise ValueError(f'unexpected cached HTTP status: {base}')
-        if validate:
-            validate(payload, info['status'])
-        return payload, info
-    if meta.exists():
+    if not body.is_file():
         raise RuntimeError(f'committed response lacks its body: {base}')
+    with gzip.open(body, 'rb') as f:
+        payload, info = f.read(), read_json(meta)
+    if hashlib.sha256(payload).hexdigest() != info['response_sha256']:
+        raise ValueError(f'cached response digest mismatch: {base}')
+    if info['status'] not in accepted:
+        raise ValueError(f'unexpected cached HTTP status: {base}')
+    if validate:
+        validate(payload, info['status'])
+    return payload, info
+
+
+def _cache_get_locked(base, url, params, timeout, accepted, validate):
+    body, meta = base.with_suffix('.gz'), base.with_suffix('.json')
+    if meta.exists():
+        return _cached_response(base, accepted, validate)
     started, clock = now(), time.monotonic()
     r = requests.get(url, params=params, timeout=(8, timeout), headers={'User-Agent': 'APHCP-apo-research-pilot/0.1'})
     elapsed = time.monotonic() - clock

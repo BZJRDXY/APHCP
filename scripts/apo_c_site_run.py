@@ -3,7 +3,7 @@ from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-import fcntl
+
 import hashlib
 import json
 import os
@@ -52,7 +52,21 @@ def route_path(root, case):
 def writer_lock(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+b') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.name == 'nt':
+            import errno
+            import msvcrt
+            import time
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -78,7 +92,7 @@ def initialize(root, samples, meta, sources, prefilter):
               'prefilter_domain': prefilter, 'catalog': read_json(root / 'run.json')['catalog'],
               'code_sha256': {name: sha(Path(__file__).with_name(name+'.py')) for name in
                               ('apo_c_site_run', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
-                               'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
+                               'apo_c_pilot', 'apo_c_union_triage', 'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
                                'verify_apo_c_coordinate_screen')}}
     record = root / 'site_inputs.json'
     if record.exists():

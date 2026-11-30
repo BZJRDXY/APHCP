@@ -9,10 +9,28 @@ import gemmi
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from apo_c_pilot import write_json
-from apo_c_coordinate_screen import prepare
+from apo_c_coordinate_screen import prepare, screen_locked
 
 
 class AliasIdentityTest(unittest.TestCase):
+    def test_mapping_io_failure_survives_as_retryable_technical_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            site = root / 'by_site' / 'holo_1ABC_one'
+            (site / 'screen').mkdir(parents=True)
+            job = (root, 'holo:1ABC:one', '2ABC', ['2ABC_1'],
+                   {'source': ['original', 'digest', 1, '1.0'], 'revision': '1.0',
+                    'origin': 'cache', 'receipt': 'proof'}, {}, False)
+            with patch('apo_c_coordinate_screen.prepare', return_value=({}, {}, {})), \
+                 patch('apo_c_coordinate_screen.auto.inspect_candidate',
+                       return_value={'candidate_sifts_error': 'connection interrupted'}) as fetch:
+                for _ in range(2):
+                    self.assertEqual(screen_locked(job)[-1], 'TECHNICAL')
+                self.assertEqual(fetch.call_count, 2)
+            from apo_c_pilot import read_json
+            receipt = read_json(site / 'screen' / '2ABC' / 'screen.json')
+            self.assertEqual(receipt['reasons'], ['CANDIDATE_MAPPING_FETCH_FAILED'])
+
     def prepare_alias(self, mapping_entity):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

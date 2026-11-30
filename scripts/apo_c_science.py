@@ -308,7 +308,7 @@ def target_geometry(holo, holo_structure):
             if coords and min(tree.query(coords)[0]) <= 4:
                 footprint.add(n)
         members.append((member, tree, footprint))
-    return op, residues, members, altlocs
+    return op, residues, members, altlocs, inst, holo['binding_instance']
 
 
 def complete_altlocs(atoms, required):
@@ -328,7 +328,7 @@ def end_segments_only(positions, length):
     return all(p < first or p > last for p in positions)
 
 
-def compare_construct(alignment, hres, hop, holo_site, cres, op, site_coords):
+def compare_construct(alignment, hres, hop, holo_site, cres, op, site_coords, assemblies=None):
     left = alignment['unaligned_holo_positions']
     right = alignment['unaligned_candidate_positions']
     if not left and not right and alignment['identity_on_aligned_positions'] == 1:
@@ -341,15 +341,44 @@ def compare_construct(alignment, hres, hop, holo_site, cres, op, site_coords):
             or set(left).intersection(holo_site)):
         return record
     holo_coords = [a['xyz'] for p in holo_site for a in positive_heavy(hres[p][1], hop)]
-    for positions, index, operator, site in ((left, hres, hop, holo_coords), (right, cres, op, site_coords)):
-        extension = [a['xyz'] for p in positions if p in index for a in positive_heavy(index[p][1], operator)]
+    if alignment.get('native_ranges'):
+        record['native_ranges'] = alignment['native_ranges']
+        record['expression_tag_positions'] = alignment['expression_tag_positions']
+        record['scope'] = 'observable_site_with_terminal_construct_difference'
+    blocking = None
+    for side, positions, index, operator, site in (('holo', left, hres, hop, holo_coords),
+                                                  ('candidate', right, cres, op, site_coords)):
+        extension = []
+        visible = []
+        for p in positions:
+            atoms = positive_heavy(index[p][1], operator) if p in index else []
+            if atoms:
+                visible.append(p)
+                extension.extend(a['xyz'] for a in atoms)
+        record[side + '_visible_terminal_positions'] = visible
         if extension and min(cKDTree(site).query(extension)[0]) <= 4:
-            return record | {'basis': 'TERMINAL_RESIDUES_CONTACT_THE_OBSERVED_SITE'}
+            blocking = 'TERMINAL_RESIDUES_CONTACT_THE_OBSERVED_SITE'
+        if alignment.get('native_ranges') and assemblies and extension:
+            instances, receptor = assemblies[side]
+            tree = cKDTree(extension)
+            contacts = []
+            for key, (other_op, _, rows) in instances.items():
+                if key == receptor:
+                    continue
+                points = [a['xyz'] for _, res in rows if res.entity_type == gemmi.EntityType.Polymer
+                          for a in positive_heavy(res, other_op)]
+                if points and min(tree.query(points)[0]) <= 4:
+                    contacts.append(key)
+            record[side + '_terminal_interface_copies'] = sorted(contacts)
+            if contacts and not blocking:
+                blocking = 'TERMINAL_RESIDUES_CONTACT_ASSEMBLY_PARTNER'
+    if blocking:
+        return record | {'basis': blocking}
     return record | {'status': 'TERMINAL_ONLY_OUTSIDE_OBSERVED_SITE'}
 
 
 def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo_metal_context=None):
-    hop, hres, members, holo_altlocs = holo_geometry
+    hop, hres, members, holo_altlocs, holo_assembly, holo_receptor = holo_geometry
     assembly = assembly_instances(structure, str(obs['assembly']), structure[0], include_water=True)
     op, label, rows = assembly[obs['instance']]
     cres = residue_index(rows)
@@ -509,7 +538,8 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo
             'candidate_site_altloc_positions': candidate_altlocs,
             'incomplete_site_altloc_positions': incomplete_altlocs,
             'construct_comparison': compare_construct(alignment, hres, hop,
-                [r['holo_label_seq'] for r in obs['mapped_site']], cres, op, site_coords)}
+                [r['holo_label_seq'] for r in obs['mapped_site']], cres, op, site_coords,
+                {'holo': (holo_assembly, holo_receptor), 'candidate': (assembly, obs['instance'])})}
 
 
 
@@ -568,6 +598,11 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
     for entity in evidence.get('entities', []):
         obs_rows = entity.get('assembly_observations', [])
         for obs in obs_rows:
+            if coordinate_site and evidence.get('candidate_sifts_error') and not entity.get('common_uniprot'):
+                obs['decision'] = {'status': 'TECHNICAL_GAP', 'reasons': ['CANDIDATE_MAPPING_FETCH_FAILED'],
+                                   'site_observation': {'status': 'UNAVAILABLE'}, 'delivery_eligible': False}
+                observations.append(obs)
+                continue
             if obs['status'] != 'ACTUAL_CONTACTS_MEASURED':
                 conflict = domain_conflict(holo, hblock, block, entity, obs)
                 if conflict:

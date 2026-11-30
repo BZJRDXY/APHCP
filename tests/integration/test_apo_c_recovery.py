@@ -36,6 +36,25 @@ _pdbx_audit_revision_history.revision_date
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_concurrent_chain_mapping_has_one_complete_response(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import sleep
+        from apo_c_pilot import cache_get
+
+        with tempfile.TemporaryDirectory() as tmp:
+            start = Barrier(4)
+            def fetch(*args, **kwargs):
+                sleep(.05)
+                return response(200)
+            def reader(_):
+                start.wait()
+                return cache_get(Path(tmp), 'sifts/example', 'https://example.invalid/mapping')
+            with patch('apo_c_pilot.requests.get', side_effect=fetch) as get, ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(reader, range(4)))
+            self.assertEqual(get.call_count, 1)
+            self.assertTrue(all(result == results[0] for result in results))
+
     def test_later_204_and_short_page_recover_without_refetching_first_page(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)

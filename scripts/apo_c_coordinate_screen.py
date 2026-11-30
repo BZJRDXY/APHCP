@@ -13,7 +13,7 @@ import re
 import resource
 import time
 import traceback
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import groupby
@@ -314,6 +314,14 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         origins = {"RCSB": {"source_rows": [{"entity": x} for x in relevant]}}
         fixed = (source["revision"], tuple(source["source"]), source["origin"], source["receipt"])
         ev = auto.inspect_candidate(root, case, prepared, pdb, origins, cfg, original=fixed)
+        mapping_error = ev.get("candidate_sifts_error")
+        if mapping_error and not any(e.get("common_uniprot") for e in ev.get("entities", [])):
+            result.update(status="TECHNICAL", reasons=["CANDIDATE_MAPPING_FETCH_FAILED"],
+                          error=ev["candidate_sifts_error"])
+            write_json(out / "evidence.json", ev)
+            result["cpu_s"] = time.process_time() - cpu
+            result["wall_s"] = time.monotonic() - initial
+            return result
         decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True)
         ev["scientific_decision"] = decision
         observations = [
@@ -356,6 +364,12 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
             result["author_annotation"] = decision["candidate_experiment"]["status"]
         result["observation_counts"] = dict(Counter(o["decision"]["status"] for _, o in observations))
         result["copy_technical_gaps"] = result["observation_counts"].get("TECHNICAL_GAP", 0)
+        if mapping_error:
+            result["mapping_error"] = mapping_error
+            result["copy_technical_gaps"] = max(1, result["copy_technical_gaps"])
+            reasons["CANDIDATE_MAPPING_FETCH_FAILED"] += 1
+            if status != "SUPPORTED_RESEARCH_PAIR":
+                status = "TECHNICAL_GAP"
         # When only a subset of RCSB entities is observable, absence on the remaining
         # entities cannot establish a scientific exclusion for the entire PDB entry.
         unknown_entity = any(not e.get("assembly_observations") for e in ev.get("entities", []))
@@ -460,13 +474,21 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     meta = read_json(root / "metadata.json")
     samples = read_json(root / "sample.json")
     counts = initialize(root, samples, meta, sources, prefilter)
-    jobs = []
+    queues = deque()
     start = now()
     clock = time.monotonic()
     for sample in samples:
         sid = sample["case"]["id"]
-        for pdb, entities in sorted(query(root, sid)["entities"].items()):
-            jobs.append((root, sid, pdb, entities, sources[pdb], meta[pdb], prefilter))
+        candidates = sorted(query(root, sid)["entities"].items())
+        if candidates:
+            queues.append((sid, deque(candidates)))
+    jobs = []
+    while queues:
+        sid, remaining = queues.popleft()
+        pdb, entities = remaining.popleft()
+        jobs.append((root, sid, pdb, entities, sources[pdb], meta[pdb], prefilter))
+        if remaining:
+            queues.append((sid, remaining))
     if online:
         from apo_c_site_fetch import screen_as_ready
         screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline, cache_runs, cache_before)

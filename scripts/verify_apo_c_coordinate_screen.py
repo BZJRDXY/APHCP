@@ -261,6 +261,8 @@ def deliver_pair(root, sid, p):
             for raw in entity["assembly_observations"]
             if raw.get("instance") == obs["instance"] and raw["assembly"] == obs["assembly"]
         )
+        v['construct_comparison'] = o['decision']['construct_comparison']
+        v['site_observation'] = o['decision']['site_observation']
         qc = check_observation(case, holo, evidence, e, o)
         extra = real_site(case, holo, v["apo_original"]["path"], o)
         measured = extra["local_ca_rmsd_independent_A"]
