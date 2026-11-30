@@ -4,7 +4,9 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolE
 from datetime import datetime
 from multiprocessing import get_context
 from pathlib import Path
+import os
 import re
+import sys
 import shutil
 import time
 
@@ -15,17 +17,17 @@ from apo_c_pilot import next_attempt, now, read_json, sha, write_json
 from holo_archive_runtime import Archive, durable_json, sync_path
 
 
-def fetch_one(root, pin, archive, limit, deadline, receipts=(), *, cache_only=False, pause=None):
+def fetch_one(root, pin, archive, limit, deadline, receipts=(), *, cache_only=False, pause=None, defer_retry=False):
     pdb, rev = pin['pdb'], pin['revision']
     if not re.fullmatch('[A-Z0-9]{4}', pdb) or not re.fullmatch(r'\d+\.\d+', rev):
         raise ValueError('invalid frozen archive identity')
     store = root / 'pinned_fetch' / (pdb + '-v' + rev)
     store.mkdir(parents=True, exist_ok=True)
     with writer_lock(store / '.fetch.lock') as lease_fd:
-        return fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd)
+        return fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd, defer_retry)
 
 
-def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd):
+def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd, defer_retry):
     pdb, rev = pin['pdb'], pin['revision']
     proof = store / 'source.json'
 
@@ -60,7 +62,7 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
         old = read_json(history)
         if old['status'] == 'FETCHED':
             return adopt(history)
-        if old.get('permanent') or old.get('request', {}).get('http_status') in (404, 410):
+        if old.get('permanent') or old.get('request', {}).get('http_status') in (404, 410) or old.get('request', {}).get('exit_code') == 63:
             permanent = history
     for attempt in sorted(store.glob('attempt-*')):
         raw, transfer = attempt / 'downloaded.cif.gz', attempt / 'transfer.json'
@@ -99,6 +101,11 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
         # A rejected or stale cache entry may still be recoverable from the pinned archive.
         return None
     used = len(list(store.glob('attempt-*/started.json')))
+    due_file = store / f'attempt-{used:03d}' / 'retry_after.json'
+    if defer_retry and used < limit and due_file.is_file():
+        due = read_json(due_file)['due_epoch']
+        if due > time.time():
+            return {'retry_due_epoch': due}
     for number in range(used + 1, limit + 1):
         if pause is not None and pause():
             return None
@@ -138,10 +145,16 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
         receipt = attempt / 'fetch' / key
         if fetched:
             return adopt(receipt)
-        if read_json(receipt).get('permanent') or trace.get('http_status') in (404,410):
+        if read_json(receipt).get('permanent') or trace.get('http_status') in (404,410) or trace.get('exit_code') == 63:
             break
         if number < limit:
-            time.sleep(min(number, 3))
+            delay = min(number, 3)
+            if defer_retry:
+                # Keep the wake time on disk; reclaiming this revision cannot reset its budget.
+                due = datetime.fromisoformat(trace.get('finished_utc') or now()).timestamp() + delay
+                durable_json(attempt / 'retry_after.json', {'due_epoch': due})
+                return {'retry_due_epoch': due}
+            time.sleep(delay)
     return dict(pin, source=None, origin='fetch_incomplete', receipt=str(store))
 
 
@@ -179,8 +192,30 @@ def publish_pair(root, sid, pdb, deliver_pair):
         return None
 
 
+def exit_with_controller(controller_pid):
+    # Linux spawn workers can otherwise remain alive holding pool pipes after a
+    # SIGKILL on the controller. Check ppid after prctl to cover the spawn race.
+    if sys.platform.startswith('linux'):
+        import ctypes
+        import signal
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+            raise OSError(ctypes.get_errno(), 'could not bind worker lifetime to its controller')
+        if os.getppid() != controller_pid:
+            os._exit(1)
+
+
+def readback_one(root, sid, pdb):
+    # This worker may outlive an abruptly killed controller. The next process
+    # must serialize writes to the same site's shared Holo assembly.
+    from verify_apo_c_coordinate_screen import deliver_pair
+    with writer_lock(root / 'by_site' / sid.replace(':', '_') / 'deliveries' / '.publish.lock'):
+        receipt = publish_pair(root, sid, pdb, deliver_pair)
+    return receipt['verified_utc'] if receipt is not None else None
+
+
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None,
-                    *, catalog=None, pause=None, priority=True, started_utc=None):
+                    *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False, release_retry_slot=False):
     screen, deliver_pair = validate_online_bundle()
     clock, start = time.monotonic(), now()
     start_epoch = datetime.fromisoformat(started_utc or start).timestamp()
@@ -235,9 +270,11 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             allowed_holo = set(read_json(frozen_view))
     historical = history_index(cache_runs or root.parent, wanted, root, cache_before, allowed_holo=allowed_holo)
     sealed = sealed_source_receipts(catalog, wanted, cache_before) if catalog else {}
-    with (ProcessPoolExecutor(workers, mp_context=get_context('spawn')) as measurements,
+    worker_options = dict(mp_context=get_context('spawn'), initializer=exit_with_controller, initargs=(os.getpid(),))
+    with (ProcessPoolExecutor(workers, **worker_options) as measurements,
           ThreadPoolExecutor(fetch_workers) as networking,
-          ThreadPoolExecutor(min(4, workers)) as cached_files):
+          ThreadPoolExecutor(min(4, workers)) as cached_files,
+          ProcessPoolExecutor(1, **worker_options) as exports):
         pending = {}
         cold = {}
         active = defaultdict(int)
@@ -252,12 +289,16 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             if not priority:
                 if cache_pending or running['cache'] or any(local_work.values()):
                     return None
-                return min(cold, key=order.__getitem__)
+                return min((p for p in cold if deadlines.get(p,0) <= time.time()), key=order.__getitem__, default=None)
             # Dict preserves the original cross-site wave order. Lower the priority
             # only once every consuming site has a verified first delivery.
             fallback, supplemental = None, None
             waiting_local = False
-            for pdb in sorted(cold, key=order.__getitem__):
+            candidates = (p for p in cold if deadlines.get(p,0) <= time.time())
+            def wave(pdb):
+                eligible = [s for s in sites[pdb] if s not in first and not local_work[s]]
+                return min((depths[s] for s in eligible), default=float('inf')), order[pdb]
+            for pdb in sorted(candidates, key=wave if rounds else order.__getitem__):
                 uncovered = sites[pdb] - first.keys()
                 eligible = {sid for sid in uncovered if not local_work[sid]}
                 if any(not active[sid] for sid in eligible):
@@ -274,9 +315,34 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 return supplemental
             return None
 
-        while pending or cache_pending or ready or cold:
+        readbacks = []
+        metrics = dict(dispatches=[], extra_wait_max_s=0., export_queue_peak=0, export_wait_max_s=0.,
+                       released_retries=0)
+        depths = defaultdict(int)
+        counted = {p.name.split('-v')[0] for p in (root/'pinned_fetch').glob('*') if any(p.glob('attempt-*/started.json'))}
+        for pdb in counted:
+            for sid in sites.get(pdb, ()):
+                depths[sid] += 1
+        queued_at = {}
+        deadlines = {}
+        export_bound = max(2, workers * 2)
+
+        def finish_site(sid, origin):
+            if origin == 'cache':
+                local_work[sid] -= 1
+            elif origin == 'network':
+                active[sid] -= 1
+
+        while pending or cache_pending or ready or cold or readbacks:
+            # Accepted screen work drains through the one writer even on a cooperative pause.
+            if readbacks and not running['delivery']:
+                index = min(range(len(readbacks)), key=lambda i: (readbacks[i][0] in first, i))
+                sid, pdb, origin, since = readbacks.pop(index)
+                metrics['export_wait_max_s'] = max(metrics['export_wait_max_s'], time.monotonic()-since)
+                submit(exports, readback_one, 'delivery', pdb, root, sid, pdb, source_kind=(sid,origin))
             if not stop():
-                while ready and running['screen'] < workers:
+                while ready and running['screen'] < workers and (not async_delivery or
+                        len(readbacks) + running['screen'] + running['delivery'] < export_bound):
                     job, source_kind = ready.popleft()
                     submit(measurements, screen, 'screen', job[2], job, source_kind=source_kind)
                 while cache_pending and running['cache'] < min(4, workers):
@@ -284,47 +350,73 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                     refs = tuple(sealed.get(pdb, ())) + tuple(historical.get(pdb, ()))
                     submit(cached_files, fetch_one, 'cache', pdb, root, relations[pdb][0][4],
                            archive, limit, deadline, refs, cache_only=True)
-                # An uncovered site can take a slot as soon as its own local
-                # work finishes, while other sites keep screening cached files.
                 while cold and running['network'] < fetch_workers:
                     pdb = next_cold()
                     if pdb is None:
                         break
                     cold.pop(pdb)
+                    deadlines.pop(pdb, None)
+                    age = time.monotonic() - queued_at[pdb]
+                    extra = sites[pdb] <= first.keys()
+                    if extra:
+                        metrics['extra_wait_max_s'] = max(metrics['extra_wait_max_s'], age)
+                    if pdb not in counted:
+                        counted.add(pdb)
+                        for sid in sites[pdb]:
+                            depths[sid] += 1
+                    metrics['dispatches'].append(dict(pdb=pdb, since_start_s=round(time.time()-start_epoch,4),
+                        extra=extra, ready_wait_s=round(age,4), depths={s:depths[s] for s in sorted(sites[pdb])},
+                        covered=len(first)))
                     for sid in sites[pdb]:
                         active[sid] += 1
                     submit(networking, fetch_one, 'network', pdb, root, relations[pdb][0][4],
-                           archive, limit, deadline, pause=stop)
+                           archive, limit, deadline, pause=stop, defer_retry=release_retry_slot)
             if not pending:
                 if stop():
                     break
+                if deadlines and not readbacks:
+                    time.sleep(max(0.,min(.1,min(deadlines.values())-time.time())))
                 continue
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            wake = min((t for t in deadlines.values() if t > time.time()), default=None)
+            timeout = max(0.,wake - time.time()) if wake is not None else None
+            done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
                 kind, pdb, source_kind = pending.pop(future)
                 running[kind] -= 1
                 value = future.result()
-                if kind == 'screen':
+                if kind == 'delivery':
+                    sid, origin = source_kind
+                    if value is not None:
+                        remember(sid, pdb, value)
+                    finish_site(sid, origin)
+                elif kind == 'screen':
                     sid, candidate, status = value
+                    if status == 'PASS' and async_delivery:
+                        readbacks.append((sid, candidate, source_kind, time.monotonic()))
+                        metrics['export_queue_peak'] = max(metrics['export_queue_peak'],len(readbacks)+running['delivery'])
+                        continue
                     if status == 'PASS':
                         pair = publish_pair(root, sid, candidate, deliver_pair)
                         if pair is not None:
                             remember(sid, candidate, pair['verified_utc'])
-                    if source_kind == 'cache':
-                        local_work[sid] -= 1
-                    elif source_kind == 'network':
-                        active[sid] -= 1
-                elif value is None:
+                    finish_site(sid, source_kind)
+                elif value is None or 'retry_due_epoch' in value:
                     for sid in sites[pdb]:
-                        if kind == 'cache':
-                            local_work[sid] -= 1
-                        else:
-                            active[sid] -= 1
+                        finish_site(sid, kind)
+                    if value is not None:
+                        deadlines[pdb] = value['retry_due_epoch']
+                        metrics['released_retries'] += 1
+                    queued_at.setdefault(pdb,time.monotonic())
                     cold[pdb] = None
                 else:
                     resolved[pdb] = value
                     ready.extend(((*row[:4], value, *row[5:]), kind) for row in relations[pdb])
 
+    metrics['delivery_capacity'] = export_bound if async_delivery else 0
+    metrics['unfinished_cold'] = len(cold)
+    metrics['pending_readbacks'] = len(readbacks)
+    write_json(next_attempt(root / 'cost_history' / 'dispatch_metrics.json'), metrics)
+    durable_json(root / 'dispatch_metrics.json', metrics)
     paused = bool(cache_pending or ready or cold)
     if not paused:
         durable_json(root / 'resolved_sources.json', resolved)

@@ -481,7 +481,7 @@ def rank_sites(root, samples, counts, online=False):
 
 
 def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30,
-               cache_runs=None, cache_before=None, priority=True, *, resume=False):
+               cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False, release_retry_slot=False):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
@@ -497,6 +497,9 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
         policy = dict(workers=workers, prefilter=prefilter, fetch_workers=fetch_workers, max_attempts=max_attempts,
                       deadline=deadline, cache_runs=str(cache_runs.resolve()) if cache_runs else None,
                       cache_before=cache_before, priority=priority)
+        for name, enabled in (("rounds", rounds), ("async_delivery", async_delivery), ("release_retry_slot", release_retry_slot)):
+            if enabled:
+                policy[name] = True
         if policy_path.exists():
             previous = read_json(policy_path)
             started = previous["started_utc"]
@@ -536,7 +539,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
         try:
             completed = screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline, cache_runs,
                                         policy["cache_before"], catalog=read_json(root / "run.json")["catalog"],
-                                        pause=pause_path.exists, priority=priority, started_utc=started)
+                                        pause=pause_path.exists, priority=priority, started_utc=started, rounds=rounds,
+                                        async_delivery=async_delivery, release_retry_slot=release_retry_slot)
         except Exception:
             checkpoint("interrupted")
             raise
@@ -583,8 +587,10 @@ def main():
     parser.add_argument("--fetch-deadline", type=float, default=30)
     parser.add_argument("--apo-cache-runs", type=Path, help="sibling Apo run collection (default: parent of this run)")
     parser.add_argument("--apo-cache-before", type=float, help="latest receipt mtime (Unix seconds), for historical cost replay")
-    parser.add_argument("--fetch-order", default="priority", choices=("priority", "fixed"),
+    parser.add_argument("--fetch-order", default="priority", choices=("priority", "fixed", "rounds"),
                         help="priority to sites without a verified first pair, or fixed wave order")
+    parser.add_argument("--async-delivery", action="store_true", help="use one independent bounded export and readback worker")
+    parser.add_argument("--release-retry-slot", action="store_true", help="let another file use the HTTP worker during retry backoff")
     control = parser.add_mutually_exclusive_group()
     control.add_argument("--pause", action="store_true", help="stop dispatching and finish active work")
     control.add_argument("--status", action="store_true", help="show progress from persisted receipts")
@@ -632,7 +638,8 @@ def main():
         else:
             run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
                        args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before,
-                       args.fetch_order == "priority")
+                       args.fetch_order != "fixed", rounds=args.fetch_order == "rounds",
+                       async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot)
 
 
 if __name__ == "__main__":
