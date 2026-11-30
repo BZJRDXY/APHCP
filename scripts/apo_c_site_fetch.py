@@ -192,6 +192,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     archive = Archive(root / 'fetch_slots', fetch_workers + 1, 1)
     wanted = {}
     cache_pending, ready = deque(), deque()
+    local_work = defaultdict(int)
     resolved, first, delivered = {}, {}, {}
 
     def remember(sid, pdb, stamp):
@@ -218,9 +219,11 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             raise ValueError(f'metadata revision disagrees with frozen source: {pdb}')
         if outside_xray_scope(row):
             resolved[pdb] = dict(pin, source=None, origin='method_outside_scope', receipt=None)
-            ready.extend((*job[:4], resolved[pdb], *job[5:]) for job in rows)
+            ready.extend(((*job[:4], resolved[pdb], *job[5:]), 'scope') for job in rows)
         else:
             cache_pending.append(pdb)
+            for sid in sites[pdb]:
+                local_work[sid] += 1
             if not pin.get('source'):
                 wanted[pdb] = pin['revision']
 
@@ -235,42 +238,52 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
         order = {pdb: i for i, pdb in enumerate(relations)}
         running = defaultdict(int)
 
-        def submit(pool, method, kind, pdb, *args, **kwargs):
-            pending[pool.submit(method, *args, **kwargs)] = (kind, pdb)
+        def submit(pool, method, kind, pdb, *args, source_kind=None, **kwargs):
+            pending[pool.submit(method, *args, **kwargs)] = (kind, pdb, source_kind)
             running[kind] += 1
 
         def next_cold():
             if not priority:
-                return next(iter(cold))
+                if cache_pending or running['cache'] or any(local_work.values()):
+                    return None
+                return min(cold, key=order.__getitem__)
             # Dict preserves the original cross-site wave order. Lower the priority
             # only once every consuming site has a verified first delivery.
             fallback, supplemental = None, None
-            for pdb in cold:
+            waiting_local = False
+            for pdb in sorted(cold, key=order.__getitem__):
                 uncovered = sites[pdb] - first.keys()
-                if any(not active[sid] for sid in uncovered):
+                eligible = {sid for sid in uncovered if not local_work[sid]}
+                if any(not active[sid] for sid in eligible):
                     return pdb
-                if uncovered and fallback is None:
+                if eligible and fallback is None:
                     fallback = pdb
+                if uncovered and not eligible:
+                    waiting_local = True
                 elif not uncovered and supplemental is None:
                     supplemental = pdb
-            return fallback or supplemental
+            if fallback:
+                return fallback
+            if not waiting_local and not cache_pending and not running['cache']:
+                return supplemental
+            return None
 
         while pending or cache_pending or ready or cold:
             if not stop():
                 while ready and running['screen'] < workers:
-                    job = ready.popleft()
-                    submit(measurements, screen, 'screen', job[2], job)
+                    job, source_kind = ready.popleft()
+                    submit(measurements, screen, 'screen', job[2], job, source_kind=source_kind)
                 while cache_pending and running['cache'] < min(4, workers):
                     pdb = cache_pending.popleft()
                     refs = tuple(sealed.get(pdb, ())) + tuple(historical.get(pdb, ()))
                     submit(cached_files, fetch_one, 'cache', pdb, root, relations[pdb][0][4],
                            archive, limit, deadline, refs, cache_only=True)
-                # Complete local checks first so cached first deliveries influence the network queue.
-                if not cache_pending and not running['cache'] and not ready and not running['screen'] and cold:
-                    cold = dict.fromkeys(sorted(cold, key=order.__getitem__))
-                while (cold and not cache_pending and not running['cache'] and
-                       (running['network'] or not (ready or running['screen'])) and running['network'] < fetch_workers):
+                # An uncovered site can take a slot as soon as its own local
+                # work finishes, while other sites keep screening cached files.
+                while cold and running['network'] < fetch_workers:
                     pdb = next_cold()
+                    if pdb is None:
+                        break
                     cold.pop(pdb)
                     for sid in sites[pdb]:
                         active[sid] += 1
@@ -282,23 +295,29 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 continue
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                kind, pdb = pending.pop(future)
+                kind, pdb, source_kind = pending.pop(future)
                 running[kind] -= 1
                 value = future.result()
-                if kind == 'network':
-                    for sid in sites[pdb]:
-                        active[sid] -= 1
                 if kind == 'screen':
                     sid, candidate, status = value
                     if status == 'PASS':
                         pair = publish_pair(root, sid, candidate, deliver_pair)
                         if pair is not None:
                             remember(sid, candidate, pair['verified_utc'])
+                    if source_kind == 'cache':
+                        local_work[sid] -= 1
+                    elif source_kind == 'network':
+                        active[sid] -= 1
                 elif value is None:
+                    for sid in sites[pdb]:
+                        if kind == 'cache':
+                            local_work[sid] -= 1
+                        else:
+                            active[sid] -= 1
                     cold[pdb] = None
                 else:
                     resolved[pdb] = value
-                    ready.extend((*row[:4], value, *row[5:]) for row in relations[pdb])
+                    ready.extend(((*row[:4], value, *row[5:]), kind) for row in relations[pdb])
 
     paused = bool(cache_pending or ready or cold)
     if not paused:
