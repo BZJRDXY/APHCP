@@ -7,10 +7,10 @@ from pathlib import Path
 import apo_c_autopilot as auto
 import gemmi
 import numpy as np
-from apo_c_coordinate_screen import prepare
-from apo_c_site_fetch import DeliveryGeometryRejected
+from apo_c_coordinate_screen import prepare, rank_sites
+from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_pilot import now, read_json, sha
-from apo_c_site_run import site_path, writer_lock
+from apo_c_site_run import query, site_path, writer_lock
 from holo_archive_runtime import durable_json
 from scipy.spatial import cKDTree
 from verify_apo_c_autopilot import (
@@ -19,6 +19,33 @@ from verify_apo_c_autopilot import (
     check_observation,
     instances,
 )
+
+
+
+def readback_construct(case, holo, candidate_path, observation, proof):
+    import hashlib
+    from apo_c_pair import reference_positions
+
+    signatures = []
+    canonical = dict((int(k), int(v)) for k, v in proof['pocket_positions'])
+    if set(canonical) != {row['label_seq'] for row in holo['site_residues']}:
+        return False
+    for path, label, author in ((case['source_uri'], holo['binding_label'], holo['site_residues'][0]['author_chain']),
+                                 (candidate_path, observation['label_asym'], observation['author_chain'])):
+        block = gemmi.cif.read(path).sole_block()
+        structure = gemmi.make_structure_from_block(block)
+        ids = {str(res.entity_id) for chain in structure[0] if chain.name == author for res in chain
+               if res.subchain == label and res.entity_type == gemmi.EntityType.Polymer}
+        if len(ids) != 1:
+            return False
+        entity = next((item for item in structure.entities if item.name in ids), None)
+        if entity is None or not entity.full_sequence:
+            return False
+        reference = reference_positions(block, proof['deposited_accession'], author)
+        if any(reference.get(n) != u for n,u in canonical.items()):
+            return False
+        signatures.append(hashlib.sha256(' '.join(entity.full_sequence).encode()).hexdigest())
+    return signatures == [proof['monomer_sequence_sha256']]*2
 
 
 def real_site(case, holo, candidate, obs):
@@ -269,6 +296,11 @@ def deliver_pair(root, sid, p):
         )
         v['construct_comparison'] = o['decision']['construct_comparison']
         v['site_observation'] = o['decision']['site_observation']
+        if o.get('deposited_identity_proof'):
+            if not readback_construct(case, holo, v['apo_original']['path'], o, o['deposited_identity_proof']):
+                raise DeliveryGeometryRejected(f'construct identity differs on readback: {h} {p}')
+            v['deposited_identity_proof'] = o['deposited_identity_proof']
+            v['query_accession'] = query(root, sid)['accession']
         qc = check_observation(case, holo, evidence, e, o)
         extra = real_site(case, holo, v["apo_original"]["path"], o)
         measured = extra["local_ca_rmsd_independent_A"]
@@ -302,6 +334,7 @@ def deliver_pair(root, sid, p):
 def audit_run(root, controls):
     rank = read_json(root / "site_ranking.json")
     all_deliveries, site_entries, audits, challenge = [], [], [], []
+    vetoes = []
     samples = read_json(root / "sample.json")
     pdbs = [entry["case"]["pdb"] for entry in samples]
     if any(not c.get("system_id") and pdbs.count(c["holo"]) != 1 for c in controls):
@@ -315,14 +348,26 @@ def audit_run(root, controls):
         folder = site_path(root, sid) / "deliveries"
         durable_json(folder / "holo.json", holo)
         records = []
+        accepted = []
         for spec in rank[sid]:
             p = spec["pdb"]
-            pair = deliver_pair(root, sid, p)
-            records.extend(dict(v, rank=spec["rank"], tied_entries=spec["tie"]) for v in pair["records"])
+            pair = publish_pair(root, sid, p, deliver_pair)
+            if pair is None:
+                vetoes.append([sid, p])
+                continue
+            accepted.append((spec, pair))
             audits.extend(pair["audits"])
             assets.update(pair["assets"])
             site_entries.append([sid, p])
             all_deliveries.append([h if pdbs.count(h) == 1 else sid, p])
+        # A geometry veto in offline mode can remove a member of a rank tie.
+        ties = {}
+        for spec, _ in accepted:
+            ties[spec['rank']] = ties.get(spec['rank'], 0) + 1
+        ranks = {}
+        for spec, pair in accepted:
+            rank_no = ranks.setdefault(spec['rank'], 1 + sum(n for k, n in ties.items() if k < spec['rank']))
+            records.extend(dict(v, rank=rank_no, tied_entries=ties[spec['rank']]) for v in pair['records'])
         durable_json(folder / "pairs.json", records)
         for control in (c for c in controls if c.get("system_id") == sid or (not c.get("system_id") and c["holo"] == h)):
             p, expected = control["pdb"], control["expected"]
@@ -364,6 +409,9 @@ def audit_run(root, controls):
             ):
                 raise ValueError("target occupancy control not reproduced")
             challenge.append(dict(holo=h, pdb=p, status=expected, geometry=extra, independent=qc))
+    if vetoes:
+        from collections import Counter
+        rank_sites(root, samples, Counter(pdbs), online=True)
     durable_json(
         root / "delivery_audit.json",
         dict(
@@ -376,6 +424,8 @@ def audit_run(root, controls):
             copies=audits,
             assembly_assets=list(assets.values()),
             controls=challenge,
+            readback_vetoes=sorted((v['system_id'], v['pdb']) for v in
+                                  (read_json(p) for p in root.glob('by_site/*/deliveries/*.rejected.json'))),
         ),
     )
     print("VERIFIED", len(all_deliveries), len(audits), len(assets), flush=True)

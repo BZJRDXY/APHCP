@@ -13,7 +13,7 @@ from holo_source_mapping import assembly_instances, connection_edges, observed_e
 
 
 RULE = 'single-chain-observed-site-v6'
-COORDINATE_SITE_RULE = 'single-chain-coordinate-site-v2'
+COORDINATE_SITE_RULE = 'single-chain-coordinate-site-v3'
 STANDARD = set('ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL'.split())
 
 
@@ -632,6 +632,9 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             if not identity and exact_sequence_identity_fallback(entity, obs, facts, missing):
                 identity = True
                 identity_basis = 'EXACT_SEQUENCE_FALLBACK'
+            if 'deposited_identity_proof' in obs:
+                identity = bool(obs['deposited_identity_proof'])
+                identity_basis = 'SAME_DEPOSITED_CONSTRUCT_AND_SITE' if identity else 'UNRESOLVED'
             reasons = []
             if not identity:
                 reasons.append('IDENTITY_NOT_RESOLVED_FOR_CHAIN')

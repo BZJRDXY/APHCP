@@ -91,7 +91,7 @@ def initialize(root, samples, meta, sources, prefilter):
     frozen = {'sites': sites, 'metadata_sha256': digest(meta), 'source_manifest_sha256': digest(sources),
               'prefilter_domain': prefilter, 'catalog': read_json(root / 'run.json')['catalog'],
               'code_sha256': {name: sha(Path(__file__).with_name(name+'.py')) for name in
-                              ('apo_c_site_run', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
+                              ('apo_c_site_run', 'apo_c_discovery_routes', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
                                'apo_c_pilot', 'apo_c_union_triage', 'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
                                'verify_apo_c_coordinate_screen')}}
     record = root / 'site_inputs.json'

@@ -27,6 +27,7 @@ import apo_c_pair as pair
 import apo_c_science as science
 import gemmi
 import numpy as np
+from apo_c_discovery_routes import PAIR_MODE, deposited_site, deposited_copy_proof
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_triplet_regression import residue_index
 from holo_source_mapping import assembly_instances
@@ -161,7 +162,12 @@ def prepare(root, system_id):
     canonical = route["accession"]
     if canonical != entry["accession"]:
         raise ValueError("frozen and retrieved accessions differ")
-    if canonical not in prepared[4]:
+    if route.get("identity_mode") == PAIR_MODE:
+        proof = deposited_site(holo, prepared, route["mapping"]["mappings"])
+        if proof is None or canonical in prepared[4]:
+            raise ValueError("Holo chain and pocket do not support the frozen comparison route")
+        holo["identity_reconciliation"] = dict(mode=PAIR_MODE, query_accession=canonical, **proof)
+    elif canonical not in prepared[4]:
         alias = read_json(root / "identity" / f"{canonical}.json")
         binding = case["identity"]["binding_instances"][0]
         records = alias_mappings(prepared[0], binding[1], route["mapping"]["mappings"])
@@ -323,6 +329,19 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
             result["cpu_s"] = time.process_time() - cpu
             result["wall_s"] = time.monotonic() - initial
             return result
+        route = query(root, system_id)
+        strict_site = holo.get("identity_reconciliation", {}).get("mode") == PAIR_MODE
+        extras = set(route.get("sequence_supplement_entities", []))
+        if (strict_site or extras) and ev.get("entities"):
+            hsite = deposited_site(holo, prepared, route["mapping"]["mappings"])
+            block = gemmi.cif.read(source["source"][0]).sole_block()
+            for entity in ev["entities"]:
+                if not strict_site and pdb + "_" + str(entity["entity_id"]) not in extras:
+                    continue
+                for observation in entity.get("assembly_observations", []):
+                    if observation.get("status") == "ACTUAL_CONTACTS_MEASURED":
+                        proof = deposited_copy_proof(root, prepared, hsite, block, entity, observation) if hsite else None
+                        observation["deposited_identity_proof"] = proof
         decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True)
         ev["scientific_decision"] = decision
         observations = [
