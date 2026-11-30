@@ -12,13 +12,15 @@ from apo_c_pilot import read_json, sha
 _RECEIPT = re.compile(r'([A-Z0-9]{4})(?:\.v(\d+)-(\d+))?(?:\.retry\d+)?\.json')
 
 
-def history_index(runs, wanted, current, before=None):
+def history_index(runs, wanted, current, before=None, *, allowed_holo=None):
     """Index receipt names once. Read and verify only the requested pinned originals."""
     index = defaultdict(list)
     if not wanted:
         return index
     for run in sorted([*runs.glob('apo-*'), *runs.glob('holo-m2-*'), *runs.glob('holo-m3-*')]):
         if not run.is_dir() or run.resolve() == current.resolve():
+            continue
+        if run.name.startswith('holo-') and allowed_holo is not None and run.name not in allowed_holo:
             continue
         directories = [run / 'fetch', *run.glob('shard-*/fetch'), *run.glob('incoming/*/fetch'),
                        *run.glob('pinned_fetch/*/attempt-*/fetch'), run / 'source_proofs', *run.glob('shard-*/source_proofs')]
@@ -37,7 +39,7 @@ def history_index(runs, wanted, current, before=None):
     return index
 
 
-def sealed_source_receipts(catalog, wanted):
+def sealed_source_receipts(catalog, wanted, before=None):
     """Resolve fixed source locators through the sealed registry's object index."""
     by_key = {f'wwpdb:{pdb}:{rev}': pdb for pdb, rev in wanted.items()}
     receipts = defaultdict(list)
@@ -58,11 +60,16 @@ def sealed_source_receipts(catalog, wanted):
                 if not raw.is_absolute() or raw.parent.name != 'raw':
                     continue
                 proof = raw.parents[1] / 'source_proofs' / (pdb + '.json')
-                if proof.is_file() and proof not in receipts[pdb]:
+                try:
+                    if before is not None and max(raw.stat().st_mtime, proof.stat().st_mtime) > before:
+                        continue
                     row = read_json(proof)
-                    if (row.get('relative_path') and
+                    if (row.get('relative_path') and proof not in receipts[pdb] and
                             (proof.parents[1] / row['relative_path']).resolve() == raw.resolve()):
                         receipts[pdb].append(proof)
+                except (OSError, ValueError, TypeError):
+                    # A stale locator does not prevent the remaining sources from resolving.
+                    continue
     return receipts
 
 

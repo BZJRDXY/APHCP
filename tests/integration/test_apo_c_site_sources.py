@@ -16,6 +16,7 @@ from apo_c_coordinate_screen import entity_outside_site, run_screen
 from apo_c_pair import reference_positions
 from apo_c_pilot import read_json, write_json
 from apo_c_site_fetch import fetch_one, screen_as_ready
+from apo_c_site_sources import history_index
 from apo_c_site_run import outside_xray_scope
 
 
@@ -50,6 +51,21 @@ _entity_poly.pdbx_seq_one_letter_code_can
 
 
 class FrozenSiteTests(unittest.TestCase):
+    def test_default_online_history_excludes_holo_runs_outside_the_frozen_view(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = '1ABC.json'
+            apo = root/'apo-history'/'fetch'/candidate
+            live = root/'holo-m2-live'/'source_proofs'/candidate
+            sealed = root/'holo-m2-sealed'/'source_proofs'/candidate
+            for receipt in (apo, live, sealed):
+                write_json(receipt,{})
+            wanted = {'1ABC':'1.0'}
+            cache = history_index(root,wanted,root/'apo-new',allowed_holo=set())
+            self.assertEqual(cache['1ABC'],[apo])
+            cache = history_index(root,wanted,root/'apo-new',allowed_holo={'holo-m2-sealed'})
+            self.assertEqual(cache['1ABC'],[apo,sealed])
+
     def test_complete_archive_body_is_recovered_before_fetch_receipt(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

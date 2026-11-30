@@ -227,8 +227,14 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             if not pin.get('source'):
                 wanted[pdb] = pin['revision']
 
-    historical = history_index(cache_runs or root.parent, wanted, root, cache_before)
-    sealed = sealed_source_receipts(catalog, wanted) if catalog else {}
+    allowed_holo = None
+    if catalog:
+        allowed_holo = set()
+        frozen_view = cache_runs / 'eligible_runs.json' if cache_runs else None
+        if frozen_view and frozen_view.is_file():
+            allowed_holo = set(read_json(frozen_view))
+    historical = history_index(cache_runs or root.parent, wanted, root, cache_before, allowed_holo=allowed_holo)
+    sealed = sealed_source_receipts(catalog, wanted, cache_before) if catalog else {}
     with (ProcessPoolExecutor(workers, mp_context=get_context('spawn')) as measurements,
           ThreadPoolExecutor(fetch_workers) as networking,
           ThreadPoolExecutor(min(4, workers)) as cached_files):
