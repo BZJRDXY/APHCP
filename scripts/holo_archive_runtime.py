@@ -117,7 +117,8 @@ class Archive:
                     condition.notify_all()
             yield slot
 
-    def request(self, url, kind, output, seconds, trace, *, headers=(), deadline=None, queue_deadline=None, max_bytes=None):
+    def request(self, url, kind, output, seconds, trace, *, headers=(), deadline=None, queue_deadline=None,
+                max_bytes=None, lease_fds=()):
         if queue_deadline is not None and (kind != 'head' or deadline is not None):
             raise ValueError('Separate bounded admission is only supported for HEAD')
         parsed = urlsplit(url)
@@ -155,7 +156,8 @@ class Archive:
                     cmd += ['--header', h]
                 try:
                     result = subprocess.run(cmd+['--url',url], capture_output=True,
-                                            pass_fds=(header.fileno(), slot_fd, *self.lease_fds), timeout=remaining+.20)
+                                            pass_fds=(header.fileno(), slot_fd, *self.lease_fds, *lease_fds),
+                                            timeout=remaining+.20)
                 except subprocess.TimeoutExpired as exc:
                     trace.update(exit_code=28, body_bytes=output.stat().st_size if output.is_file() and kind!='head' else 0)
                     raise TimeoutError('Archive transport watchdog expired') from exc

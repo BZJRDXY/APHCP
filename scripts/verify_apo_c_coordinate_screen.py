@@ -8,6 +8,7 @@ import apo_c_autopilot as auto
 import gemmi
 import numpy as np
 from apo_c_coordinate_screen import prepare
+from apo_c_site_fetch import DeliveryGeometryRejected
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_run import site_path, writer_lock
 from holo_archive_runtime import durable_json
@@ -185,15 +186,17 @@ def deliver_pair(root, sid, p):
     folder.mkdir(parents=True, exist_ok=True)
     checked = folder / (p + ".verified.json")
     fingerprint = sha(pth / "screen.json")
+    first_verified = None
     if checked.is_file():
         prior = read_json(checked)
         if prior["system_id"] != sid or prior["pdb"] != p:
             raise ValueError("pair receipt belongs to another site")
+        for path, checksum in prior["file_sha256"].items():
+            if sha(Path(path)) != checksum:
+                raise ValueError(f"verified file changed: {path}")
         if prior["screen_sha256"] == fingerprint:
-            for path, checksum in prior["file_sha256"].items():
-                if sha(Path(path)) != checksum:
-                    raise ValueError(f"verified file changed: {path}")
             return prior
+        first_verified = prior["verified_utc"]
     case, holo, prepared = prepare(root, sid)
     h = case["pdb"]
     records, audits, assets = [], [], {}
@@ -203,7 +206,10 @@ def deliver_pair(root, sid, p):
         raise ValueError("candidate decision belongs to another site")
     evidence = read_json(pth / "evidence.json")
     result = read_json(pth / "screen.json")
-    asset_record = folder / (p + ".evidence.json")
+    # A recheck can add an observed copy. Stage its evidence separately so an
+    # interruption cannot invalidate the evidence of an already published pair.
+    evidence_name = p + (f".{fingerprint}.evidence.json" if first_verified else ".evidence.json")
+    asset_record = folder / evidence_name
     if asset_record.is_file() and read_json(asset_record).get("screen_sha256") == fingerprint:
         evidence["materialized_assemblies"] = read_json(asset_record)["materialized_assemblies"]
     else:
@@ -284,10 +290,11 @@ def deliver_pair(root, sid, p):
             and same_measure
         )
         if not checks_ok:
-            raise ValueError(f"geometry cross-check failed: {h} {p} {qc} {extra}")
+            raise DeliveryGeometryRejected(f"geometry cross-check failed: {h} {p} {qc} {extra}")
         audits.append(dict(holo=h, pdb=p, pass_all=checks_ok, **qc, **extra))
     receipt = dict(system_id=sid, pdb=p, screen_sha256=fingerprint, records=records, audits=audits,
-                   assets=assets, file_sha256={f: sha(Path(f)) for f in (*assets, str(asset_record))}, verified_utc=now())
+                   assets=assets, file_sha256={f: sha(Path(f)) for f in (*assets, str(asset_record))},
+                   verified_utc=first_verified or now())
     durable_json(checked, receipt)
     return receipt
 

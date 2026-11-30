@@ -67,7 +67,7 @@ def writer_lock(path):
         else:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        yield lock.fileno()
 
 
 def initialize(root, samples, meta, sources, prefilter):

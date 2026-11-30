@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from apo_c_coordinate_screen import entity_outside_site, run_screen
 from apo_c_pair import reference_positions
 from apo_c_pilot import read_json, write_json
-from apo_c_site_fetch import screen_as_ready
+from apo_c_site_fetch import fetch_one, screen_as_ready
 from apo_c_site_run import outside_xray_scope
 
 
@@ -50,6 +50,26 @@ _entity_poly.pdbx_seq_one_letter_code_can
 
 
 class FrozenSiteTests(unittest.TestCase):
+    def test_complete_archive_body_is_recovered_before_fetch_receipt(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            attempt = root/'pinned_fetch'/'1ABC-v1.1'/'attempt-001'
+            body = gzip.compress(b"data_1ABC\n_entry.id 1ABC\nloop_\n_pdbx_audit_revision_history.data_content_type\n"
+                                 b"_pdbx_audit_revision_history.major_revision\n_pdbx_audit_revision_history.minor_revision\n"
+                                 b"_pdbx_audit_revision_history.revision_date\n'Structure model' 1 1 2020-01-01\n")
+            digest = hashlib.sha256(body).hexdigest()
+            write_json(attempt/'started.json', {'pdb':'1ABC'})
+            write_json(attempt/'transfer.json', dict(http_started=True, http_status=200,
+                      bytes_received=len(body), complete_sha256=digest))
+            (attempt/'downloaded.cif.gz').write_bytes(body)
+            archive = Mock()
+            pin = dict(pdb='1ABC', revision='1.1', source=None, expected_sha256=digest)
+            new = fetch_one(root, pin, archive, 1, 1)
+            self.assertEqual(Path(new['source'][0]).read_bytes(), body)
+            self.assertEqual(fetch_one(root, pin, archive, 1, 1), new)
+            self.assertEqual(len(list(attempt.parent.glob('attempt-*/started.json'))), 1)
+            archive.request.assert_not_called()
+
     def test_mixed_verifier_fails_before_creating_site_or_fetch_state(self):
         legacy = ModuleType("verify_apo_c_coordinate_screen")
         with TemporaryDirectory() as tmp, patch.dict(sys.modules, {legacy.__name__: legacy}):

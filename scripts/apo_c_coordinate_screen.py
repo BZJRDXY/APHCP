@@ -7,6 +7,7 @@ revision manifests from the pilot. Each candidate is classified individually.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import tempfile
 import re
@@ -440,7 +441,7 @@ def screen_locked(job):
     return case_id, pdb, result["status"]
 
 
-def rank_sites(root, samples, counts):
+def rank_sites(root, samples, counts, online=False):
     result = {}
     for sample in samples:
         case = sample["case"]
@@ -449,8 +450,22 @@ def rank_sites(root, samples, counts):
         if ({r["pdb"] for r in records} != set(query(root, sid)["entities"])
                 or any(r["system_id"] != sid for r in records)):
             raise ValueError(f"incomplete or foreign screens for {sid}")
-        qualified = sorted((r for r in records if r["status"] == "PASS"),
-                           key=lambda r: (r["rank_components"], r["pdb"]))
+        qualified = []
+        for record in records:
+            if record["status"] != "PASS":
+                continue
+            if online:
+                pdb = record["pdb"]
+                site = site_path(root, sid)
+                folder = site / "deliveries"
+                fingerprint = sha(site / "screen" / pdb / "screen.json")
+                success, rejected = (folder / (pdb + suffix) for suffix in (".verified.json", ".rejected.json"))
+                if not (success.is_file() and read_json(success).get("screen_sha256") == fingerprint):
+                    if rejected.is_file() and read_json(rejected).get("screen_sha256") == fingerprint:
+                        continue
+                    raise ValueError(f"missing delivery result for {sid} {pdb}")
+            qualified.append(record)
+        qualified.sort(key=lambda r: (r["rank_components"], r["pdb"]))
         ranked = []
         for key, group in groupby(qualified, key=lambda r: r["rank_components"]):
             tied = list(group)
@@ -465,7 +480,8 @@ def rank_sites(root, samples, counts):
     return result
 
 
-def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30, cache_runs=None, cache_before=None):
+def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30,
+               cache_runs=None, cache_before=None, priority=True, *, resume=False):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
@@ -474,6 +490,27 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     meta = read_json(root / "metadata.json")
     samples = read_json(root / "sample.json")
     counts = initialize(root, samples, meta, sources, prefilter)
+    policy_path = root / "online_policy.json"
+    status_path = root / "online_status.json"
+    pause_path = root / "pause.request.json"
+    if online:
+        policy = dict(workers=workers, prefilter=prefilter, fetch_workers=fetch_workers, max_attempts=max_attempts,
+                      deadline=deadline, cache_runs=str(cache_runs.resolve()) if cache_runs else None,
+                      cache_before=cache_before, priority=priority)
+        if policy_path.exists():
+            previous = read_json(policy_path)
+            started = previous["started_utc"]
+            if cache_before is None:
+                policy["cache_before"] = previous["options"]["cache_before"]
+            if previous["options"] != policy:
+                raise ValueError("online policy changed; resume with the recorded policy or start a new Run")
+        else:
+            started = now()
+            if cache_before is None:
+                policy["cache_before"] = time.time()
+            write_json(policy_path, dict(started_utc=started, options=policy))
+        if resume:
+            pause_path.unlink(missing_ok=True)
     queues = deque()
     start = now()
     clock = time.monotonic()
@@ -490,8 +527,23 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
         if remaining:
             queues.append((sid, remaining))
     if online:
+        def checkpoint(state):
+            durable_json(status_path, dict(state=state, started_utc=started, updated_utc=now(),
+                                         sites=len(samples), candidate_relations=len(jobs)))
+
+        checkpoint("running")
         from apo_c_site_fetch import screen_as_ready
-        screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline, cache_runs, cache_before)
+        try:
+            completed = screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline, cache_runs,
+                                        policy["cache_before"], catalog=read_json(root / "run.json")["catalog"],
+                                        pause=pause_path.exists, priority=priority, started_utc=started)
+        except Exception:
+            checkpoint("interrupted")
+            raise
+        if not completed:
+            checkpoint("paused")
+            print("PAUSED", root, flush=True)
+            return
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             for i, row in enumerate(pool.map(screen, jobs, chunksize=1), 1):
@@ -500,7 +552,7 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     finish = now()
     screen_seconds = time.monotonic() - clock
     t = time.monotonic()
-    result = rank_sites(root, samples, counts)
+    result = rank_sites(root, samples, counts, online)
     ru = resource.getrusage(resource.RUSAGE_CHILDREN)
     durable_json(
         root / "screen_cost.json",
@@ -515,6 +567,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
             "candidate_relations": len(jobs),
         },
     )
+    if online:
+        checkpoint("screened")
     print("RANKED", {h: len(rows) for h, rows in result.items()}, flush=True)
 
 
@@ -529,13 +583,56 @@ def main():
     parser.add_argument("--fetch-deadline", type=float, default=30)
     parser.add_argument("--apo-cache-runs", type=Path, help="sibling Apo run collection (default: parent of this run)")
     parser.add_argument("--apo-cache-before", type=float, help="latest receipt mtime (Unix seconds), for historical cost replay")
+    parser.add_argument("--fetch-order", default="priority", choices=("priority", "fixed"),
+                        help="priority to sites without a verified first pair, or fixed wave order")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--pause", action="store_true", help="stop dispatching and finish active work")
+    control.add_argument("--status", action="store_true", help="show progress from persisted receipts")
+    control.add_argument("--resume", action="store_true", help="continue using the Run's recorded online policy")
     args = parser.parse_args()
-    if min(args.workers, args.fetch_workers, args.max_fetch_attempts, args.fetch_deadline) <= 0:
-        parser.error("worker, request and time budgets must be positive")
+    if min(args.workers, args.fetch_workers, args.fetch_deadline) <= 0 or args.max_fetch_attempts < 0:
+        parser.error("worker counts and deadlines must be positive; attempts may be zero for a cache-only run")
     root = args.run.resolve()
+    policy_path = root / "online_policy.json"
+    status_path = root / "online_status.json"
+    pause_path = root / "pause.request.json"
+    if args.pause or args.status:
+        if not policy_path.is_file():
+            parser.error("no online Run policy found")
+        if args.pause:
+            durable_json(pause_path, dict(requested_utc=now()))
+        progress = read_json(status_path) if status_path.is_file() else {}
+        status = progress.get("state", "ready")
+        if status == "running" and pause_path.is_file():
+            status = "pause_requested"
+        if progress.get("state") == "running":
+            import fcntl
+            with (root / ".site-writer.lock").open("rb") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    status = "paused" if pause_path.exists() else "interrupted"
+        print(json.dumps(dict(state=status, last_checkpoint=progress.get("updated_utc"),
+                              candidate_relations=progress.get("candidate_relations"),
+                              screened=sum(1 for _ in root.glob("by_site/*/screen/*/screen.json")),
+                              verified=sum(1 for _ in root.glob("by_site/*/deliveries/*.verified.json")),
+                              rejected=sum(1 for _ in root.glob("by_site/*/deliveries/*.rejected.json")),
+                              network_attempts=sum(1 for _ in root.glob("pinned_fetch/*/attempt-*/started.json")))))
+        return
     with writer_lock(root / ".site-writer.lock"):
-        run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
-                   args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before)
+        if args.resume:
+            if not policy_path.is_file():
+                parser.error("no online Run policy found")
+            options = read_json(policy_path)["options"]
+            if options["cache_runs"]:
+                options["cache_runs"] = Path(options["cache_runs"])
+            run_screen(root, online=True, resume=True, **options)
+        else:
+            run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
+                       args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before,
+                       args.fetch_order == "priority")
 
 
 if __name__ == "__main__":

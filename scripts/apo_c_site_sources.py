@@ -1,6 +1,7 @@
 from collections import defaultdict
 from pathlib import Path
 import re
+import sqlite3
 
 import gemmi
 from apo_c_pair import revision as original_revision
@@ -34,6 +35,35 @@ def history_index(runs, wanted, current, before=None):
                     continue
                 index[match[1]].append(receipt)
     return index
+
+
+def sealed_source_receipts(catalog, wanted):
+    """Resolve fixed source locators through the sealed registry's object index."""
+    by_key = {f'wwpdb:{pdb}:{rev}': pdb for pdb, rev in wanted.items()}
+    receipts = defaultdict(list)
+    keys = sorted(by_key)
+    with sqlite3.connect(Path(catalog).resolve().as_uri() + '?mode=ro&immutable=1', uri=True) as db:
+        for start in range(0, len(keys), 128):
+            group = keys[start:start + 128]
+            placeholders = ','.join('?' for _ in group)
+            hits = db.execute(
+                "SELECT object_id, output_uri FROM run_item WHERE stage='FIXED_SOURCE' "
+                f"AND status='PASS' AND object_id IN ({placeholders}) ORDER BY object_id, output_uri", group
+            )
+            for key, uri in hits:
+                if not uri:
+                    continue
+                raw = Path(uri)
+                pdb = by_key[key]
+                if not raw.is_absolute() or raw.parent.name != 'raw':
+                    continue
+                proof = raw.parents[1] / 'source_proofs' / (pdb + '.json')
+                if proof.is_file() and proof not in receipts[pdb]:
+                    row = read_json(proof)
+                    if (row.get('relative_path') and
+                            (proof.parents[1] / row['relative_path']).resolve() == raw.resolve()):
+                        receipts[pdb].append(proof)
+    return receipts
 
 
 def check_original(pin, original):
