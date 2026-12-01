@@ -103,7 +103,7 @@ def check_observation(sample, holo_evidence, evidence, entity, observation):
 
 
 def audit_delivery_assembly(source, original_metadata, assembly_id, model_num, output, required_connections=(),
-                            *, source_chain_names=False):
+                            *, source_chain_names=False, require_first_model=False):
     """Compare the final deliverable against its fixed experimental source."""
     block = gemmi.cif.read(str(source)).sole_block()
     structure = gemmi.make_structure_from_block(block)
@@ -114,6 +114,8 @@ def audit_delivery_assembly(source, original_metadata, assembly_id, model_num, o
     seen_revision = '.'.join(map(str, max(revisions))) if revisions else None
     assembly = next(a for a in structure.assemblies if a.name == str(assembly_id))
     model = next(m for m in structure if m.num == model_num)
+    if require_first_model and model_num != structure[0].num:
+        raise ValueError('Apo delivery does not use the first deposited model')
     naming = gemmi.HowToNameCopiedChain.Dup if source_chain_names else gemmi.HowToNameCopiedChain.AddNumber
     expected = gemmi.make_assembly(assembly, model, naming)
     actual = gemmi.read_structure(output['path'])
@@ -156,6 +158,23 @@ def audit_delivery_assembly(source, original_metadata, assembly_id, model_num, o
             'max_occupancy_delta': occupancy_delta, 'applicable_connection_endpoints_ok': same_links,
             'applicable_connections': len(actual.connections), 'required_connections': sorted(required),
             'hash_ok': digest(output['path']) == output['qc']['sha256'], 'atoms': len(last)}
+
+
+def audit_holo_delivery(delivery, holo):
+    identity = delivery['holo_identity']
+    if 'holo_system' in delivery:
+        from apo_c_holo_reference import audit_holo_reference
+
+        if (identity != holo['identity'] or delivery['system_id'] != holo['system_id']
+                or delivery['holo_context']['source_model'] != holo['model']):
+            raise ValueError('Holo reference identity differs from the pairing identity')
+        return audit_holo_reference(delivery)
+    asset = delivery['holo_assembly']
+    return audit_delivery_assembly(
+        delivery['holo_original'],
+        {'pdb': identity['pdb_id'], 'revision': identity['revision'], 'sha256': identity['source_sha256']},
+        identity['assembly'], holo['model'], asset, {edge['id'] for edge in holo['target_connections']},
+        source_chain_names='source_mapping' in asset)
 
 
 def main():
@@ -212,13 +231,9 @@ def main():
                                   'atoms': s[0].count_atom_sites(),
                                   'atom_count_ok': s[0].count_atom_sites() == info['qc']['expected_atoms']})
         for delivery in case.get('deliveries', []):
-            h = delivery['holo_identity']
             c = delivery['apo_original']
             obs = delivery['apo_observation']
-            targets = {e['id'] for e in case['holo_evidence']['target_connections']}
-            delivery_checks.append(audit_delivery_assembly(
-                delivery['holo_original'], {'pdb': h['pdb_id'], 'revision': h['revision'], 'sha256': h['source_sha256']},
-                h['assembly'], case['holo_evidence']['model'], delivery['holo_assembly'], targets))
+            delivery_checks.append(audit_holo_delivery(delivery, case['holo_evidence']))
             delivery_checks.append(audit_delivery_assembly(
                 c['path'], {'pdb': delivery['candidate'], 'revision': c['revision'], 'sha256': c['sha256']},
                 obs['assembly'], obs['model'], delivery['apo_assembly']))

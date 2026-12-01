@@ -1,11 +1,11 @@
 """Export assemblies with source atom lineage and experimental-value readback."""
 from collections import Counter, defaultdict
+from hashlib import sha256
 from math import dist, fsum
 from sys import float_info
 
 import gemmi
 
-from holo_candidate_batch import sha256
 from holo_source_mapping import MappingError, assembly_instances
 
 ATOM = '_atom_site.'
@@ -178,7 +178,7 @@ def endpoint_field(j, key):
 
 def resolve_end(edge, j, index, model):
     name = lambda k: endpoint_field(j, k)
-    opts = index[model, *(text(edge.get(name(k))) for k in (LABEL, 'label_comp_id', 'label_atom_id'))]
+    opts = index[(model, *(text(edge.get(name(k))) for k in (LABEL, 'label_comp_id', 'label_atom_id')))]
     fields = {name(k): k for k in ('label_seq_id','auth_asym_id','auth_comp_id','auth_seq_id')}
     fields[name('PDB_ins_code')] = 'pdbx_PDB_ins_code'
     alt = text(edge.get(name('label_alt_id')))
@@ -564,7 +564,11 @@ def export(path, source, entry, assembly, models, labels, *, complete=False, ver
     if not verify:
         work.replace(path)
     present_alt = Counter(text(r['label_alt_id']) for r in actual if text(r['label_alt_id']))
-    artifact = {'path': str(path), 'sha256': sha256(path), 'bytes': path.stat().st_size, 'model_ids': list(models),
+    digest = sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    artifact = {'path': str(path), 'sha256': digest.hexdigest(), 'bytes': path.stat().st_size, 'model_ids': list(models),
             'model_members': {m: {label: counts[str(m), label] for label in sorted(labels)} for m in models},
             'atom_count': len(actual), 'connections': [{'source': link, 'output': other} for link, other in zip(source_links, disk_links)],
             'base_pairs': disk_pairs, 'omitted_touching_connections': omitted,

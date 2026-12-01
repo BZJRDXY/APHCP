@@ -591,9 +591,9 @@ def other_copy_site_notes(pdb, selected, observations):
     return notes
 
 
-def deliver_observations(case, holo, prepared, candidates, directory, *, verified_holo_asset=None):
+def deliver_observations(case, holo, prepared, candidates, directory, *, holo_reference=None):
     deliveries = []
-    holo_asset = verified_holo_asset
+    holo_asset = None
     for row in candidates:
         evidence = read_json(Path(row['evidence_path']))
         scientific = evidence['scientific_decision']
@@ -602,7 +602,7 @@ def deliver_observations(case, holo, prepared, candidates, directory, *, verifie
         assemblies = {a['assembly']: a for a in evidence['materialized_assemblies']}
         accepted = [(obs, entity['assembly_observations']) for entity in evidence['entities']
                     for obs in entity['assembly_observations'] if obs['decision']['delivery_eligible']]
-        if holo_asset is None:
+        if holo_reference is None and holo_asset is None:
             path = directory / 'holo_full_assembly.cif'
             attempt = 1
             while path.exists() and not path.with_suffix('.json').exists():
@@ -623,7 +623,8 @@ def deliver_observations(case, holo, prepared, candidates, directory, *, verifie
         for obs, same_entity in accepted:
             deliveries.append({
                 'system_id': case['id'], 'candidate': row['pdb'], 'role_evidence': scientific['holo_target_role'],
-                'holo_identity': holo['identity'], 'holo_original': holo['source'], 'holo_assembly': holo_asset,
+                **(holo_reference if holo_reference is not None else {
+                    'holo_identity': holo['identity'], 'holo_original': holo['source'], 'holo_assembly': holo_asset}),
                 'apo_original': evidence['candidate_source'], 'apo_assembly': assemblies[obs['assembly']],
                 'apo_observation': {k: obs[k] for k in ('model', 'instance', 'label_asym', 'author_chain', 'assembly')},
                 'holo_target_members': holo['target_members'], 'mapped_site': obs['mapped_site'],

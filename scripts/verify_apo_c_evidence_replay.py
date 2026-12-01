@@ -13,7 +13,7 @@ from pathlib import Path
 
 import gemmi
 
-from verify_apo_c_autopilot import audit_delivery_assembly, check_observation, digest, instances
+from verify_apo_c_autopilot import audit_delivery_assembly, audit_holo_delivery, check_observation, digest, instances
 
 
 OBS_KEYS = ('model', 'instance', 'label_asym', 'author_chain', 'assembly')
@@ -303,10 +303,7 @@ def check_delivery(sample, result, evidence, delivery):
     geometry = check_observation(sample, holo, evidence, entity, observation)
     require(all(geometry[key] for key in GEOMETRY_CHECKS), 'source geometry differs from the delivered observation')
     mapped_count = check_mapped_atoms(sample, source, observation)
-    holo_check = audit_delivery_assembly(
-        delivery['holo_original'], {'pdb': identity['pdb_id'], 'revision': identity['revision'],
-                                    'sha256': identity['source_sha256']}, identity['assembly'], holo['model'],
-        delivery['holo_assembly'], {edge['id'] for edge in holo['target_connections']})
+    holo_check = audit_holo_delivery(delivery, holo)
     apo_check = audit_delivery_assembly(
         source['path'], {'pdb': code, 'revision': source['revision'], 'sha256': source['sha256']},
         copy['assembly'], copy['model'], delivery['apo_assembly'])
@@ -474,8 +471,9 @@ def main():
                     copy = (code, *(delivery['apo_observation'][key] for key in OBS_KEYS))
                     require(copy not in seen, 'duplicate delivered chain copy')
                     seen.add(copy)
+                    local_assets = ('apo_assembly',) if 'holo_system' in delivery else ('holo_assembly', 'apo_assembly')
                     require(all(Path(delivery[key]['path']).resolve().is_relative_to(replay_root)
-                                for key in ('holo_assembly', 'apo_assembly')),
+                                for key in local_assets),
                             'delivered assembly is outside the replay Run')
                     receipt['delivery_checks'].append(check_delivery(sample, result, candidates[code], delivery))
                 except checked_errors as exc:
