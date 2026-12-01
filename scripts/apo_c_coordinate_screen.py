@@ -260,13 +260,22 @@ def entity_domain_proof(holo, prepared, pdb, entity_ids, source):
         raise ValueError("candidate source differs from its fixed revision")
     entity_rows = block.get_mmcif_category("_entity_poly.")
     refs = block.get_mmcif_category("_struct_ref.")
-    coverage, excluded = [], []
+    coverage, excluded, reconciled = [], [], {}
     for identifier in entity_ids:
-        matched = entity_outside_site(block, accession, footprint, identifier.split("_")[-1], entity_rows, refs)
+        entity = identifier.split("_")[-1]
+        matched = entity_outside_site(block, accession, footprint, entity, entity_rows, refs)
         if matched:
+            row = entity_rows["entity_id"].index(entity)
+            seq = "".join(entity_rows["pdbx_seq_one_letter_code_can"][row].split())
+            span = pair.exact_construct_containment(prepared[2], seq, [item["label_seq"] for item in site])
+            if span:
+                # Only pass sequence evidence forward after both fixed sources
+                # independently contradict the candidate's reference spans.
+                reconciled[identifier] = span
+                continue
             excluded.append(identifier)
             coverage.extend(matched)
-    if not excluded:
+    if not excluded and not reconciled:
         return None
     return {
         "pdb": pdb,
@@ -277,6 +286,7 @@ def entity_domain_proof(holo, prepared, pdb, entity_ids, source):
         "holo_site_uniprot": sorted(footprint),
         "candidate_chains": coverage,
         "disjoint_entities": excluded,
+        "sequence_span_overrides": reconciled,
     }
 
 
@@ -286,7 +296,7 @@ def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
     return proof if proof and set(proof["disjoint_entities"]) == set(entity_ids) else None
 
 
-def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, out):
+def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, out, *, max_assembly_instances=128):
     initial = time.monotonic()
     cpu = time.process_time()
     result = {
@@ -300,6 +310,9 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
     relevant = list(entities)
     if outside_xray_scope(metadata):
         result.update(status="SCOPE", reasons=["METHOD_OUTSIDE_THIS_XRAY_PILOT"])
+    elif source.get("origin") == "holo_scope_deferred":
+        result.update(status="REVIEW", reasons=["HOLO_TARGET_PARTIAL_OR_COMPLEX"],
+                      holo_scope_blockers=source["holo_scope_blockers"])
     elif not source.get("source"):
         result.update(status="TECHNICAL", reasons=["PINNED_ORIGINAL_UNAVAILABLE"])
     else:
@@ -316,8 +329,10 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         cfg = {
             "max_compressed_bytes": 20000000,
             "max_asymmetric_unit_atoms": 200000,
-            "max_assembly_instances": 128,
+            "max_assembly_instances": max_assembly_instances,
         }
+        if proof and proof["sequence_span_overrides"]:
+            cfg["sequence_span_overrides"] = proof["sequence_span_overrides"]
         origins = {"RCSB": {"source_rows": [{"entity": x} for x in relevant]}}
         fixed = (source["revision"], tuple(source["source"]), source["origin"], source["receipt"])
         ev = auto.inspect_candidate(root, case, prepared, pdb, origins, cfg, original=fixed)
@@ -426,7 +441,7 @@ def screen(job):
 
 
 def screen_locked(job):
-    root, case_id, pdb, entities, source, meta, prefilter = job
+    root, case_id, pdb, entities, source, meta, prefilter, *assembly_budget = job
     site = site_path(root, case_id)
     location = site / "screen" / pdb
     attempts = site / "attempts" / pdb
@@ -434,6 +449,10 @@ def screen_locked(job):
     fixed = source.get("source")
     key = dict(system_id=case_id, pdb=pdb, revision=source["revision"],
                source_sha256=fixed[1] if fixed else None, entities=sorted(entities), prefilter=prefilter)
+    if assembly_budget:
+        key["max_assembly_instances"] = assembly_budget[0]
+    if source.get("origin") == "holo_scope_deferred":
+        key["holo_scope_blockers"] = source["holo_scope_blockers"]
     if location.is_symlink():
         prior = read_json(location / "screen.json")
         if prior["system_id"] != case_id or prior["pdb"] != pdb:
@@ -447,7 +466,7 @@ def screen_locked(job):
             return case_id, pdb, prior["status"]
     out = Path(tempfile.mkdtemp(prefix="attempt-", dir=attempts))
     try:
-        result = examine(*job, out)
+        result = examine(*job[:7], out, **({"max_assembly_instances": assembly_budget[0]} if assembly_budget else {}))
     except Exception as ex:
         result = dict(holo=case_id.split(":")[1], system_id=case_id, pdb=pdb, status="TECHNICAL", copies=[],
                       reasons=["MEASUREMENT_ERROR"], error=repr(ex), trace=traceback.format_exc())
@@ -500,7 +519,8 @@ def rank_sites(root, samples, counts, online=False):
 
 
 def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30,
-               cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False, release_retry_slot=False):
+               cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False,
+               release_retry_slot=False, defer_ineligible_holo=False, max_assembly_instances=128):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
@@ -516,9 +536,12 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
         policy = dict(workers=workers, prefilter=prefilter, fetch_workers=fetch_workers, max_attempts=max_attempts,
                       deadline=deadline, cache_runs=str(cache_runs.resolve()) if cache_runs else None,
                       cache_before=cache_before, priority=priority)
-        for name, enabled in (("rounds", rounds), ("async_delivery", async_delivery), ("release_retry_slot", release_retry_slot)):
+        for name, enabled in (("rounds", rounds), ("async_delivery", async_delivery), ("release_retry_slot", release_retry_slot),
+                              ("defer_ineligible_holo", defer_ineligible_holo)):
             if enabled:
                 policy[name] = True
+        if max_assembly_instances != 128:
+            policy["max_assembly_instances"] = max_assembly_instances
         if policy_path.exists():
             previous = read_json(policy_path)
             started = previous["started_utc"]
@@ -536,16 +559,28 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     queues = deque()
     start = now()
     clock = time.monotonic()
+    deferred = {}
     for sample in samples:
         sid = sample["case"]["id"]
         candidates = sorted(query(root, sid)["entities"].items())
         if candidates:
             queues.append((sid, deque(candidates)))
+            if online and defer_ineligible_holo:
+                try:
+                    _, holo, _ = prepare(root, sid)
+                except (OSError, RuntimeError, ValueError, KeyError, IndexError):
+                    # A failed precheck cannot prove scope exclusion. Let the
+                    # normal per-relation screen record the preparation error.
+                    continue
+                blockers = science.coordinate_target_blockers(holo)
+                if blockers:
+                    deferred[sid] = blockers
     jobs = []
     while queues:
         sid, remaining = queues.popleft()
         pdb, entities = remaining.popleft()
-        jobs.append((root, sid, pdb, entities, sources[pdb], meta[pdb], prefilter))
+        job = (root, sid, pdb, entities, sources[pdb], meta[pdb], prefilter)
+        jobs.append(job if max_assembly_instances == 128 else (*job, max_assembly_instances))
         if remaining:
             queues.append((sid, remaining))
     if online:
@@ -559,7 +594,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
             completed = screen_as_ready(root, jobs, workers, fetch_workers, max_attempts, deadline, cache_runs,
                                         policy["cache_before"], catalog=read_json(root / "run.json")["catalog"],
                                         pause=pause_path.exists, priority=priority, started_utc=started, rounds=rounds,
-                                        async_delivery=async_delivery, release_retry_slot=release_retry_slot)
+                                        async_delivery=async_delivery, release_retry_slot=release_retry_slot,
+                                        deferred_sites=deferred)
         except Exception:
             checkpoint("interrupted")
             raise
@@ -610,12 +646,16 @@ def main():
                         help="priority to sites without a verified first pair, or fixed wave order")
     parser.add_argument("--async-delivery", action="store_true", help="use one independent bounded export and readback worker")
     parser.add_argument("--release-retry-slot", action="store_true", help="let another file use the HTTP worker during retry backoff")
+    parser.add_argument("--defer-ineligible-holo", action="store_true",
+                        help="defer candidates serving only Holo targets outside the coordinate site's ligand scope")
+    parser.add_argument("--max-assembly-instances", type=int, default=128,
+                        help="expansion budget for a separately scoped supplement run")
     control = parser.add_mutually_exclusive_group()
     control.add_argument("--pause", action="store_true", help="stop dispatching and finish active work")
     control.add_argument("--status", action="store_true", help="show progress from persisted receipts")
     control.add_argument("--resume", action="store_true", help="continue using the Run's recorded online policy")
     args = parser.parse_args()
-    if min(args.workers, args.fetch_workers, args.fetch_deadline) <= 0 or args.max_fetch_attempts < 0:
+    if min(args.workers, args.fetch_workers, args.fetch_deadline, args.max_assembly_instances) <= 0 or args.max_fetch_attempts < 0:
         parser.error("worker counts and deadlines must be positive; attempts may be zero for a cache-only run")
     root = args.run.resolve()
     policy_path = root / "online_policy.json"
@@ -658,7 +698,8 @@ def main():
             run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
                        args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before,
                        args.fetch_order != "fixed", rounds=args.fetch_order == "rounds",
-                       async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot)
+                       async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot,
+                       defer_ineligible_holo=args.defer_ineligible_holo, max_assembly_instances=args.max_assembly_instances)
 
 
 if __name__ == "__main__":

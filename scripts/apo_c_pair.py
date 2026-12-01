@@ -182,6 +182,20 @@ def exact_aligned_span(query, target, alignment, holo_start, candidate_start, co
         'unaligned_candidate_positions': [t for t in range(1, len(target) + 1) if not candidate_start <= t <= candidate_end]}
 
 
+def exact_construct_containment(query, target, site):
+    """Return the single exact end-to-end placement, including the entire Holo site."""
+    query, target = ''.join(query), ''.join(target)
+    if not query or not target or 'X' in query or 'X' in target:
+        return None
+    start = target.find(query)
+    if start >= 0 and target.find(query, start + 1) < 0:
+        return 1, start + 1, len(query)
+    start = query.find(target)
+    if start >= 0 and query.find(target, start + 1) < 0 and all(start < n <= start + len(target) for n in site):
+        return start + 1, 1, len(target)
+    return None
+
+
 def tagged_end_alignment(query, target, alignment, holo_reference, candidate_reference, site, holo_tags, candidate_tags):
     """Align identical reference cores when all extra residues are depositor-tagged ends."""
     if holo_reference and candidate_reference and set(holo_reference.values()) != set(candidate_reference.values()):

@@ -7,13 +7,13 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from apo_c_literature import deposited_apo
-from apo_c_pair import align_coordinates, reference_segments
+from apo_c_pair import align_coordinates, get_sequence, reference_segments
 from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
 from holo_source_mapping import assembly_instances, connection_edges, observed_endpoint
 
 
 RULE = 'single-chain-observed-site-v6'
-COORDINATE_SITE_RULE = 'single-chain-coordinate-site-v3'
+COORDINATE_SITE_RULE = 'single-chain-coordinate-site-v4'
 STANDARD = set('ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL'.split())
 
 
@@ -377,7 +377,66 @@ def compare_construct(alignment, hres, hop, holo_site, cres, op, site_coords, as
     return record | {'status': 'TERMINAL_ONLY_OUTSIDE_OBSERVED_SITE'}
 
 
-def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo_metal_context=None):
+def corresponding_peripheral_chain(candidate, contacts, projected, fit, holo_geometry,
+                                  holo_structure, candidate_structure, holo_site):
+    """Prove that a specific neighboring chain is retained outside the target volume."""
+    if not projected or fit[2] > 1.0:
+        return None
+    if any(m['missing_ccd_heavy_atom_names'] != [] or any(a['altloc'] for a in m['observed_heavy_atoms'])
+           for m, _, _ in projected):
+        return None
+    c_op, _, c_rows = candidate
+    residues = [(author, r) for author, r in c_rows if r.entity_type == gemmi.EntityType.Polymer]
+    keys = {(x['author_chain'], x['author_seq'], x['component']) for x in contacts}
+    local = [r for author, r in residues if (author, str(r.seqid), r.name) in keys]
+    observed = {r.label_seq: r for r in local}
+    if len(local) != len(keys) or len(observed) != len(local) or None in observed:
+        return None
+    atoms = [a for _, r in residues for a in positive_heavy(r, c_op)]
+    # Include every observed conformation when bounding the whole neighbor;
+    # alternate atoms far from the pocket do not invalidate that bound.
+    if not atoms:
+        return None
+    xyz = [a['xyz'] for a in atoms]
+    distance = min(float(min(probe.query(xyz)[0])) for _, probe, _ in projected)
+    if distance <= 4:
+        return None
+    seq = get_sequence(candidate_structure, residues)
+    hop, hres, members, _, holo_assembly, receptor = holo_geometry
+    site_tree = cKDTree([a['xyz'] for p in holo_site for a in positive_heavy(hres[p][1], hop)])
+    matches = []
+    for key, (h_op, _, h_rows) in holo_assembly.items():
+        if key == receptor or not h_rows or any(r.entity_type != gemmi.EntityType.Polymer for _, r in h_rows):
+            continue
+        h_index = {r.label_seq: r for _, r in h_rows}
+        if len(h_index) != len(h_rows) or not observed.keys() <= h_index.keys():
+            continue
+        if any(r.name != h_index[n].name for n, r in observed.items()) or get_sequence(holo_structure, h_rows) != seq:
+            continue
+        delta, local_points = [], []
+        for n, r in observed.items():
+            hs = positive_heavy(h_index[n], h_op)
+            hc = [a['xyz'] for a in hs if a['name'] == 'CA' and not a['altloc']]
+            cc = [a['xyz'] for a in positive_heavy(r, c_op) if a['name'] == 'CA' and not a['altloc']]
+            if len(hc) != 1 or len(cc) != 1:
+                break
+            delta.append(float(np.linalg.norm(np.asarray(hc[0]) @ fit[0] + fit[1] - cc[0])))
+            local_points.extend(a['xyz'] for a in hs)
+        else:
+            if max(delta) > 3 or min(site_tree.query(local_points)[0]) > 4:
+                continue
+            h_xyz = [a['xyz'] for _, r in h_rows for a in positive_heavy(r, h_op)]
+            h_distance = min(float(min(tree.query(h_xyz)[0])) for _, tree, _ in members)
+            if h_distance > 4:
+                matches.append(dict(holo_instance=key, contact_label_positions=sorted(observed),
+                                    max_contact_ca_displacement_A=round(max(delta), 4),
+                                    holo_distance_to_target_A=round(h_distance, 4),
+                                    candidate_distance_to_projected_target_A=round(distance, 4)))
+    return matches[0] if len(matches) == 1 else None
+
+
+def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo_metal_context=None,
+                        holo_structure=None):
     hop, hres, members, holo_altlocs, holo_assembly, holo_receptor = holo_geometry
     assembly = assembly_instances(structure, str(obs['assembly']), structure[0], include_water=True)
     op, label, rows = assembly[obs['instance']]
@@ -466,10 +525,21 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo
                                     'component': 'protein_partner', 'holo_member': member['component'],
                                     'residues': sorted(keys), 'shared_actual_contact_positions': shared,
                                     'candidate_heavy_atoms_within_2A_of_probe': overlap})
+    peripheral = {}
     for contact in near:
         if contact['kind'] == 'polymer':
-            if not any(x['component_instance'] == contact['instance'] for x in assignments):
+            instance = contact['instance']
+            if any(x['component_instance'] == instance for x in assignments):
+                continue
+            if instance not in peripheral:
+                peripheral[instance] = None if holo_structure is None else corresponding_peripheral_chain(
+                    assembly[instance], protein_contacts[instance], projected, fit, holo_geometry,
+                    holo_structure, structure, coordinates)
+            if peripheral[instance] is None:
                 unresolved.append(contact)
+            else:
+                companions.append(contact | {'basis': 'CORRESPONDING_PERIPHERAL_PROTEIN_COPY',
+                                             'partner_evidence': peripheral[instance]})
             continue
         c_op, _, c_rows = assembly[contact['instance']]
         partners = [res for author, res in c_rows if author == contact['author_chain'] and
@@ -568,6 +638,23 @@ def exact_sequence_identity_fallback(entity, observation, facts, missing):
         for row in observation.get('mapped_site') or []
     )
 
+def coordinate_target_blockers(holo):
+    members = holo['target_members']
+    if len(members) != 1:
+        return ['multiple_target_members']
+    member = members[0]
+    blockers = []
+    if member['entity_type'] != 'EntityType.NonPolymer':
+        blockers.append('not_one_nonpolymer_ligand')
+    if len(member['observed_heavy_atoms']) < 3:
+        blockers.append('fewer_than_three_observed_heavy_atoms')
+    if member['missing_ccd_heavy_atom_names'] != []:
+        blockers.append('incomplete_or_unverified_ligand')
+    if holo['external_covalent_connections']:
+        blockers.append('external_covalent_link')
+    return blockers
+
+
 def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False):
     rule = COORDINATE_SITE_RULE if coordinate_site else RULE
     if evidence['status'] != 'SOURCE_AND_ENTITY_READ':
@@ -587,7 +674,7 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
     ordinary_target = (len(members) == 1 and members[0]['entity_type'] == 'EntityType.NonPolymer'
                        and len(members[0]['observed_heavy_atoms']) >= 3
                        and not holo['external_covalent_connections'])
-    complete_target = ordinary_target and members[0]['missing_ccd_heavy_atom_names'] == []
+    complete_target = not coordinate_target_blockers(holo)
     holo_metal_context = (hblock, hs, holo) if coordinate_site and complete_target and any(
         edge['kind'] == 'metalc' for edge in holo['target_connections']) else None
     target_alt = any(a['altloc'] for m in members for a in m['observed_heavy_atoms'])
@@ -625,7 +712,8 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             if identity:
                 identity_basis = 'SIFTS_CHAIN'
             facts = inspect_observation(obs, hgeom, structure, block, entity['sequence_alignment'],
-                                        holo_metal_context=holo_metal_context)
+                                        holo_metal_context=holo_metal_context,
+                                        holo_structure=hs if coordinate_site and complete_target else None)
             missing = [row['holo_label_seq'] for row in obs['mapped_site']
                        if not row.get('observed_positive_heavy_atoms') or
                        not row.get('same_residue_component') or row.get('missing_relative_holo_heavy_atoms')]

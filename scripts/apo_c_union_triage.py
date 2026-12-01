@@ -13,8 +13,9 @@ import apo_c_pair
 import apo_c_pilot
 import apo_c_triplet_regression
 import holo_source_mapping
-from apo_c_pair import (anchored_end_alignment, deposited_tag_positions, get_sequence, reference_positions,
-                        revision, sequence_map, tagged_end_alignment)
+from apo_c_pair import (anchored_end_alignment, deposited_tag_positions, exact_aligned_span,
+                        exact_construct_containment, get_sequence, reference_positions, revision,
+                        sequence_map, tagged_end_alignment)
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_triplet_regression import (component_contacts, deposited_metadata, positive_heavy,
                                       residue_index, unobserved_records)
@@ -46,7 +47,7 @@ def existing_original(db, pdb, required_revision=None):
 
 
 def candidate_evidence(run, holo, pdb, source_rows, q, qblock, qstruct, qseq, qsite, db,
-                       fixed_source=None, fixed_origin=None, max_assembly_instances=None):
+                       fixed_source=None, fixed_origin=None, max_assembly_instances=None, sequence_span_overrides=None):
     source = fixed_source or existing_original(db, pdb)
     source_origin = fixed_origin or 'sealed_catalog_asset_file'
     supplemental = run / 'rank_comparison' / 'supplemental_raw' / f'{pdb}.json'
@@ -107,6 +108,13 @@ def candidate_evidence(run, holo, pdb, source_rows, q, qblock, qstruct, qseq, qs
                     tagged = tagged_end_alignment(qseq, cseq, alignment, h_ref, refs[0], qsite, h_tags, c_tags)
                     mapping, alignment = tagged or anchored_end_alignment(
                         qseq, cseq, mapping, alignment, h_ref, refs[0], qsite)
+        expected_span = (sequence_span_overrides or {}).get(f'{pdb}_{entity_id}')
+        if expected_span:
+            span = exact_construct_containment(qseq, cseq, qsite)
+            if span != expected_span or len(common) != 1:
+                raise ValueError('fixed sequences no longer corroborate the reference span contradiction')
+            mapping, alignment = exact_aligned_span(
+                qseq, cseq, alignment, *span, 'UNIQUE_EXACT_CONSTRUCT_WITH_CONFLICTING_REFERENCE_SPAN', 0)
         covered = {x: mapping[x] for x in qsite if x in mapping}
         record = {'entity_id': entity_id, 'source_accessions': cacc, 'common_uniprot': common,
                   'sequence_alignment': alignment, 'holo_site_residues': len(qsite),

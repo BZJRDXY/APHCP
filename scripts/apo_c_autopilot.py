@@ -453,7 +453,8 @@ def inspect_candidate(run, case, prepared, pdb, origins, config, original=None):
         result = apo_c_union_triage.candidate_evidence(
             run, case['pdb'], pdb, rows, {'sifts_common_uniprot': accessions},
             block, structure, sequence, site, db, fixed_source=source, fixed_origin=source_origin,
-            max_assembly_instances=config['max_assembly_instances'])
+            max_assembly_instances=config['max_assembly_instances'],
+            sequence_span_overrides=config.get('sequence_span_overrides'))
         if 'candidate_source' in result:
             result['candidate_source'].update(required_revision=wanted, receipt=source_receipt)
     if any(not e.get('common_uniprot') for e in result.get('entities', [])):

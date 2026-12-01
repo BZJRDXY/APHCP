@@ -215,7 +215,8 @@ def readback_one(root, sid, pdb):
 
 
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None,
-                    *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False, release_retry_slot=False):
+                    *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False,
+                    release_retry_slot=False, deferred_sites=None):
     screen, deliver_pair = validate_online_bundle()
     clock, start = time.monotonic(), now()
     start_epoch = datetime.fromisoformat(started_utc or start).timestamp()
@@ -223,6 +224,10 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     relations = defaultdict(list)
     for job in jobs:
         relations[job[2]].append(job)
+    deferred_sites = deferred_sites or {}
+    distinct_pinned_files = len(relations)
+    snapshot_hits = sum(bool(rows[0][4].get('source')) for rows in relations.values())
+    deferred_files = []
     sites = {pdb: {job[1] for job in rows} for pdb, rows in relations.items()}
     archive = Archive(root / 'fetch_slots', fetch_workers + 1, 1)
     wanted = {}
@@ -247,7 +252,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             if screen_path.is_file() and sha(screen_path) == receipt['screen_sha256']:
                 remember(sid, pdb, receipt['verified_utc'])
 
-    for pdb, rows in relations.items():
+    for pdb, rows in list(relations.items()):
         pin, row = rows[0][4:6]
         metadata = row['rcsb_accession_info']
         if row.get('rcsb_id', pdb) != pdb or pin['pdb'] != pdb or pin['revision'] != f"{metadata['major_revision']}.{metadata['minor_revision']}":
@@ -256,6 +261,22 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             resolved[pdb] = dict(pin, source=None, origin='method_outside_scope', receipt=None)
             ready.extend(((*job[:4], resolved[pdb], *job[5:]), 'scope') for job in rows)
         else:
+            active_rows = []
+            for job in rows:
+                if job[1] in deferred_sites:
+                    source = dict(pin, source=None, origin='holo_scope_deferred', receipt=None,
+                                  holo_scope_blockers=deferred_sites[job[1]])
+                    ready.append(((*job[:4], source, *job[5:]), 'scope'))
+                else:
+                    active_rows.append(job)
+            if not active_rows:
+                deferred_files.append(pdb)
+                resolved[pdb] = dict(pin, source=None, origin='holo_scope_deferred', receipt=None)
+                del relations[pdb]
+                del sites[pdb]
+                continue
+            relations[pdb] = active_rows
+            sites[pdb] = {job[1] for job in active_rows}
             cache_pending.append(pdb)
             for sid in sites[pdb]:
                 local_work[sid] += 1
@@ -426,15 +447,17 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                    if not (p.parent / 'transfer.json').is_file()]
     cost = dict(
         started_utc=start, finished_utc=now(), elapsed_s=round(time.monotonic()-clock,4), site_relations=len(jobs),
-        distinct_pinned_files=len(relations), snapshot_hits=sum(bool(r[0][4].get('source')) for r in relations.values()),
+        distinct_pinned_files=distinct_pinned_files, snapshot_hits=snapshot_hits,
         cumulative_gets=sum(bool(t.get('http_started')) for t in transfers),
         cumulative_body_bytes=sum(t.get('bytes_received',0) for t in transfers),
         interrupted_attempts_with_unknown_traffic=len(attempts_started)-len(transfers),
         interrupted_partial_bytes_lower_bound=sum(p.stat().st_size for p in unconfirmed if p.is_file()),
         method_skips=sorted(p for p,s in resolved.items() if s['origin']=='method_outside_scope'),
+        deferred_holo_sites=deferred_sites, deferred_exclusive_files=sorted(deferred_files),
         historical_cache_hits=sorted(p for p,s in resolved.items() if s['origin']=='historical_apo_fetch'),
         historical_archive_hits=sorted(p for p,s in resolved.items() if s['origin']=='historical_archive_source'),
-        sources_still_missing=sorted(p for p,s in resolved.items() if not s['source'] and s['origin']!='method_outside_scope'),
+        sources_still_missing=sorted(p for p,s in resolved.items() if not s['source']
+                                     and s['origin'] not in {'method_outside_scope', 'holo_scope_deferred'}),
         verified_pairs=list(delivered.values()), first_by_site=first, paused=paused)
     write_json(next_attempt(root / 'cost_history' / 'source_delivery_cost.json'), cost)
     durable_json(root / 'source_delivery_cost.json', cost)
