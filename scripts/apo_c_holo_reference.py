@@ -11,11 +11,29 @@ from holo_source_mapping import assembly_instances
 from holo_v1_export import describe_instances, export, output_label
 
 
+class HoloReferenceFileError(ValueError):
+    """A pinned Holo reference must be restored before this pair can publish."""
+
+    def __init__(self, path, expected_sha256, reason):
+        self.path = str(path)
+        self.expected_sha256 = expected_sha256
+        self.reason = reason
+        super().__init__(f'{reason}: {path}')
+
+
+def check_reference_file(path, expected_sha256):
+    try:
+        actual = sha(Path(path))
+    except FileNotFoundError as error:
+        raise HoloReferenceFileError(path, expected_sha256, 'HOLO_REFERENCE_MISSING') from error
+    if actual != expected_sha256:
+        raise HoloReferenceFileError(path, expected_sha256, 'HOLO_REFERENCE_SHA256_MISMATCH')
+
+
 def read_holo_context(original, identity):
     """Read the first source model and its complete Assembly copies into memory."""
     source = Path(original)
-    if sha(source) != identity['source_sha256']:
-        raise ValueError('Holo original bytes differ from the fixed source')
+    check_reference_file(source, identity['source_sha256'])
     block = gemmi.cif.read(str(source)).sole_block()
     if revision(block, identity['pdb_id'])[0] != identity['revision']:
         raise ValueError('Holo original revision differs from the fixed source')
@@ -41,8 +59,7 @@ def _inspect(reference):
     system = reference['holo_system']
     locator = reference['holo_source_mapping']
     mapping_path = Path(locator['path'])
-    if sha(mapping_path) != locator['sha256']:
-        raise ValueError('sealed Holo source mapping hash differs')
+    check_reference_file(mapping_path, locator['sha256'])
     mapping = read_json(mapping_path)
     artifact = mapping['artifact']
     if (any(mapping[k] != identity[k] for k in ('pdb_id', 'revision', 'source_sha256', 'assembly'))
@@ -67,6 +84,7 @@ def _inspect(reference):
     full_labels = {output_label(v) for v in instances.values()}
     args = (block, identity['pdb_id'], identity['assembly'], identity['model_scope'])
     options = dict(verify=True, expanded=instances if expanded else None)
+    check_reference_file(system['path'], system['sha256'])
     observed, _ = export(Path(system['path']), *args, labels, **options)
     if (observed['sha256'] != system['sha256'] or observed['atom_count'] != artifact['atom_count']
             or observed['model_members'][context['source_model']] != artifact['model_members'][str(context['source_model'])]):
@@ -79,6 +97,7 @@ def _inspect(reference):
             if scope != 'complete_assembly' or whole['qc']['sha256'] != system['sha256']:
                 raise ValueError('Holo system does not cover the referenced complete Assembly')
         else:
+            check_reference_file(whole['path'], whole['qc']['sha256'])
             full, _ = export(Path(whole['path']), *args, full_labels, complete=True, **options)
             if full['sha256'] != whole['qc']['sha256'] or full['atom_count'] != context['atoms']:
                 raise ValueError('sealed Holo complete Assembly differs from the fixed source')

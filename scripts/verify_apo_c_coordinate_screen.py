@@ -8,7 +8,7 @@ import apo_c_autopilot as auto
 import gemmi
 import numpy as np
 from apo_c_coordinate_screen import prepare, rank_sites
-from apo_c_holo_reference import resolve_holo_reference
+from apo_c_holo_reference import HoloReferenceFileError, check_reference_file, resolve_holo_reference
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_run import query, site_path, writer_lock
@@ -220,8 +220,17 @@ def deliver_pair(root, sid, p):
         prior = read_json(checked)
         if prior["system_id"] != sid or prior["pdb"] != p:
             raise ValueError("pair receipt belongs to another site")
+        references = set()
+        for record in prior['records']:
+            if 'holo_system' in record:
+                references.update((record['holo_original'], record['holo_system']['path'],
+                                   record['holo_source_mapping']['path']))
+                if complete := record['holo_assembly']:
+                    references.add(complete['path'])
         for path, checksum in prior["file_sha256"].items():
-            if sha(Path(path)) != checksum:
+            if path in references:
+                check_reference_file(path, checksum)
+            elif sha(Path(path)) != checksum:
                 raise ValueError(f"verified file changed: {path}")
         if prior["screen_sha256"] == fingerprint:
             return prior
@@ -235,7 +244,21 @@ def deliver_pair(root, sid, p):
         raise ValueError("candidate decision belongs to another site")
     evidence = read_json(pth / "evidence.json")
     result = read_json(pth / "screen.json")
-    reference, holo_audit = resolve_holo_reference(read_json(root / 'run.json')['catalog'], case, holo)
+    started = time.time()
+    clock = time.monotonic()
+    outcome = 'error'
+    try:
+        reference, holo_audit = resolve_holo_reference(read_json(root / 'run.json')['catalog'], case, holo)
+        outcome = 'verified'
+    except HoloReferenceFileError as error:
+        outcome = error.reason
+        raise
+    finally:
+        previous = folder / (p + '.holo-reference-timing.json')
+        timings = read_json(previous) if previous.is_file() else []
+        timings.append(dict(system_id=sid, pdb=p, started_epoch=started, finished_epoch=time.time(),
+                            elapsed_seconds=time.monotonic()-clock, outcome=outcome))
+        durable_json(previous, timings)
     assets[holo_audit['path']] = holo_audit
     # A recheck can add an observed copy. Stage its evidence separately so an
     # interruption cannot invalidate the evidence of an already published pair.
@@ -417,6 +440,8 @@ def audit_run(root, controls):
             controls=challenge,
             readback_vetoes=sorted((v['system_id'], v['pdb']) for v in
                                   (read_json(p) for p in root.glob('by_site/*/deliveries/*.rejected.json'))),
+            pending_technical_deliveries=[read_json(p) for p in
+                                          sorted(root.glob('by_site/*/deliveries/*.technical.json'))],
         ),
     )
     print("VERIFIED", len(all_deliveries), len(audits), len(assets), flush=True)

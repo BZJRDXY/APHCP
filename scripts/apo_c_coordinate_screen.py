@@ -505,6 +505,9 @@ def rank_sites(root, samples, counts, online=False):
                 folder = site / "deliveries"
                 fingerprint = sha(site / "screen" / pdb / "screen.json")
                 success, rejected = (folder / (pdb + suffix) for suffix in (".verified.json", ".rejected.json"))
+                technical = folder / (pdb + '.technical.json')
+                if technical.is_file() and read_json(technical).get('screen_sha256') == fingerprint:
+                    continue
                 if not (success.is_file() and read_json(success).get("screen_sha256") == fingerprint):
                     if rejected.is_file() and read_json(rejected).get("screen_sha256") == fingerprint:
                         continue
@@ -634,7 +637,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
         },
     )
     if online:
-        checkpoint("screened")
+        pending_delivery = next(root.glob('by_site/*/deliveries/*.technical.json'), None)
+        checkpoint('delivery_pending' if pending_delivery else 'screened')
     print("RANKED", {h: len(rows) for h, rows in result.items()}, flush=True)
 
 
@@ -691,6 +695,7 @@ def main():
                               screened=sum(1 for _ in root.glob("by_site/*/screen/*/screen.json")),
                               verified=sum(1 for _ in root.glob("by_site/*/deliveries/*.verified.json")),
                               rejected=sum(1 for _ in root.glob("by_site/*/deliveries/*.rejected.json")),
+                              delivery_pending=sum(1 for _ in root.glob('by_site/*/deliveries/*.technical.json')),
                               network_attempts=sum(1 for _ in root.glob("pinned_fetch/*/attempt-*/started.json")))))
         return
     with writer_lock(root / ".site-writer.lock"):

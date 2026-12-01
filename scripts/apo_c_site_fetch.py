@@ -179,17 +179,30 @@ class DeliveryGeometryRejected(ValueError):
 
 
 def publish_pair(root, sid, pdb, deliver_pair):
+    from apo_c_holo_reference import HoloReferenceFileError
+
     folder = root / 'by_site' / sid.replace(':', '_')
     rejected = folder / 'deliveries' / (pdb + '.rejected.json')
+    technical = folder / 'deliveries' / (pdb + '.technical.json')
     fingerprint = sha(folder / 'screen' / pdb / 'screen.json')
     if rejected.is_file() and read_json(rejected).get('screen_sha256') == fingerprint:
         return None
     try:
-        return deliver_pair(root, sid, pdb)
+        receipt = deliver_pair(root, sid, pdb)
+    except HoloReferenceFileError as error:
+        previous = read_json(technical) if technical.is_file() else {}
+        durable_json(technical, dict(system_id=sid, pdb=pdb, screen_sha256=fingerprint,
+                                    status='RETRYABLE_TECHNICAL', reason=error.reason, path=error.path,
+                                    expected_sha256=error.expected_sha256, updated_utc=now(),
+                                    attempts=previous.get('attempts', 0) + 1))
+        return None
     except DeliveryGeometryRejected as error:
         durable_json(rejected, dict(system_id=sid, pdb=pdb, screen_sha256=fingerprint,
                                    reason=str(error), rejected_utc=now()))
+        technical.unlink(missing_ok=True)
         return None
+    technical.unlink(missing_ok=True)
+    return receipt
 
 
 def exit_with_controller(controller_pid):
@@ -445,6 +458,12 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     attempts_started = list((root / 'pinned_fetch').glob('*/attempt-*/started.json'))
     unconfirmed = [p.parent / 'downloaded.cif.gz' for p in attempts_started
                    if not (p.parent / 'transfer.json').is_file()]
+    technical = [read_json(p) for p in sorted(root.glob('by_site/*/deliveries/*.technical.json'))]
+    for gap in technical:
+        delivered.pop((gap['system_id'], gap['pdb']), None)
+    first.clear()
+    for event in sorted(delivered.values(), key=lambda event: (event['pair_verified_utc'], event['pdb'])):
+        first.setdefault(event['system_id'], event)
     cost = dict(
         started_utc=start, finished_utc=now(), elapsed_s=round(time.monotonic()-clock,4), site_relations=len(jobs),
         distinct_pinned_files=distinct_pinned_files, snapshot_hits=snapshot_hits,
@@ -458,7 +477,8 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
         historical_archive_hits=sorted(p for p,s in resolved.items() if s['origin']=='historical_archive_source'),
         sources_still_missing=sorted(p for p,s in resolved.items() if not s['source']
                                      and s['origin'] not in {'method_outside_scope', 'holo_scope_deferred'}),
-        verified_pairs=list(delivered.values()), first_by_site=first, paused=paused)
+        verified_pairs=list(delivered.values()), first_by_site=first, paused=paused,
+        pending_technical_deliveries=technical)
     write_json(next_attempt(root / 'cost_history' / 'source_delivery_cost.json'), cost)
     durable_json(root / 'source_delivery_cost.json', cost)
     return not paused
