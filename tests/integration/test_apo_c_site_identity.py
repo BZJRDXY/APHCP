@@ -10,9 +10,23 @@ import gemmi
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from apo_c_pilot import write_json
 from apo_c_coordinate_screen import prepare, screen_locked
+from apo_c_science import bind_reviewed_holo_role
 
 
 class AliasIdentityTest(unittest.TestCase):
+    def test_reviewed_role_does_not_transfer_to_another_instance_of_the_same_ccd(self):
+        sid = 'holo:1ABC:one'
+        identity = dict(pdb_id='1ABC', revision='1.0', source_sha256='a' * 64, assembly='1',
+                        model_scope=[1], binding_instances=[['1.A', 'A', '1']],
+                        target_residue_instances=[['1.B', 'B', '1', '2', 'A', '501', 'ATP']])
+        holo = dict(system_id=sid, identity=identity, role='REVIEW', external_covalent_connections=[],
+                    target_members=[{'component': 'ATP'}])
+        reviewed = dict(system_id=sid, identity=identity, target_ccd='ATP', assertion='OBSERVED_BOUND_TARGET',
+                        review_source_sha256='b' * 64, basis='Independently reviewed target instance')
+        self.assertEqual(bind_reviewed_holo_role(holo, reviewed)['status'], 'REVIEWED_FIXED_INSTANCE')
+        wrong = dict(identity, target_residue_instances=[['1.C', 'C', '1', '2', 'A', '502', 'ATP']])
+        self.assertEqual(bind_reviewed_holo_role(holo, dict(reviewed, identity=wrong))['status'], 'IDENTITY_MISMATCH')
+
     def test_mapping_io_failure_survives_as_retryable_technical_receipt(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -94,6 +94,8 @@ def initialize(root, samples, meta, sources, prefilter):
                               ('apo_c_site_run', 'apo_c_discovery_routes', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
                                'apo_c_pilot', 'apo_c_union_triage', 'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
                                'verify_apo_c_coordinate_screen')}}
+    if review_sha := read_json(root / 'run.json').get('holo_role_review_sha256'):
+        frozen['holo_role_review_sha256'] = review_sha
     record = root / 'site_inputs.json'
     if record.exists():
         if read_json(record) != frozen:

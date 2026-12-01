@@ -21,11 +21,29 @@ def text_value(block, tag):
     return gemmi.cif.as_string(block.find_value(tag) or '')
 
 
+def bind_reviewed_holo_role(holo, review):
+    """Bind an already approved role to the exact deposited Holo observation."""
+    if review.get('system_id') != holo['system_id'] or review.get('identity') != holo['identity']:
+        return {'status': 'IDENTITY_MISMATCH'}
+    members = holo['target_members']
+    if (holo.get('role') != 'REVIEW' or len(members) != 1 or holo['external_covalent_connections']
+            or review.get('target_ccd') != members[0]['component']):
+        return {'status': 'OUTSIDE_ROLE_REVIEW_SCOPE'}
+    digest = review.get('review_source_sha256', '')
+    if (review.get('assertion') != 'OBSERVED_BOUND_TARGET' or not isinstance(digest, str)
+            or not re.fullmatch('[a-f0-9]{64}', digest) or not review.get('basis')):
+        return {'status': 'UNSUPPORTED_REVIEW'}
+    return {'status': 'REVIEWED_FIXED_INSTANCE', 'evidence': review}
+
+
 def deposited_target_role(holo, block, structure):
     historic = holo.get('role')
     if historic == 'PASS':
         return {'status': 'HISTORICAL_EVIDENCE', 'historic_role': historic,
                 'evidence': holo.get('role_evidence')}
+    review = holo.get('reviewed_holo_role', {})
+    if review.get('status') == 'REVIEWED_FIXED_INSTANCE':
+        return {**review, 'historic_role': historic}
     members = holo['target_members']
     if historic != 'REVIEW' or len(members) != 1 or holo['external_covalent_connections']:
         return {'status': 'UNRESOLVED', 'historic_role': historic}

@@ -591,9 +591,9 @@ def other_copy_site_notes(pdb, selected, observations):
     return notes
 
 
-def deliver_observations(case, holo, prepared, candidates, directory):
+def deliver_observations(case, holo, prepared, candidates, directory, *, verified_holo_asset=None):
     deliveries = []
-    holo_asset = None
+    holo_asset = verified_holo_asset
     for row in candidates:
         evidence = read_json(Path(row['evidence_path']))
         scientific = evidence['scientific_decision']

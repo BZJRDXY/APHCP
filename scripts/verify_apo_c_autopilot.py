@@ -102,7 +102,8 @@ def check_observation(sample, holo_evidence, evidence, entity, observation):
             'instance': observation['instance'], 'assembly': observation['assembly']}
 
 
-def audit_delivery_assembly(source, original_metadata, assembly_id, model_num, output, required_connections=()):
+def audit_delivery_assembly(source, original_metadata, assembly_id, model_num, output, required_connections=(),
+                            *, source_chain_names=False):
     """Compare the final deliverable against its fixed experimental source."""
     block = gemmi.cif.read(str(source)).sole_block()
     structure = gemmi.make_structure_from_block(block)
@@ -113,7 +114,7 @@ def audit_delivery_assembly(source, original_metadata, assembly_id, model_num, o
     seen_revision = '.'.join(map(str, max(revisions))) if revisions else None
     assembly = next(a for a in structure.assemblies if a.name == str(assembly_id))
     model = next(m for m in structure if m.num == model_num)
-    naming = gemmi.HowToNameCopiedChain.AddNumber
+    naming = gemmi.HowToNameCopiedChain.Dup if source_chain_names else gemmi.HowToNameCopiedChain.AddNumber
     expected = gemmi.make_assembly(assembly, model, naming)
     actual = gemmi.read_structure(output['path'])
 

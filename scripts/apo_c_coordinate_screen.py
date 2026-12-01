@@ -7,6 +7,7 @@ revision manifests from the pilot. Each candidate is classified individually.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import tempfile
@@ -153,11 +154,17 @@ def alias_mappings(block, label, mappings):
 def prepare(root, system_id):
     entry = next(x for x in read_json(root / "sample.json") if x["case"]["id"] == system_id)
     case = entry["case"].copy()
-    catalog = read_json(root / "run.json")["catalog"]
-    case.update(auto.read_holo_role(catalog, case))
+    run = read_json(root / "run.json")
+    case.update(auto.read_holo_role(run["catalog"], case))
     holo, prepared = auto.prepare_holo(case)
     if prepared is None:
         raise ValueError("Holo geometry unavailable")
+    if expected := run.get("holo_role_review_sha256"):
+        payload = (root / "holo_role_review.json").read_bytes()
+        if hashlib.sha256(payload).hexdigest() != expected:
+            raise ValueError("Holo role review manifest differs from the frozen run")
+        if review := json.loads(payload).get(system_id):
+            holo["reviewed_holo_role"] = science.bind_reviewed_holo_role(holo, review)
     route = query(root, system_id)
     canonical = route["accession"]
     if canonical != entry["accession"]:

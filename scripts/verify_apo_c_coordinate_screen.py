@@ -1,6 +1,7 @@
 """Export each accepted assembly and validate the actual pocket and coordinates."""
 
 import argparse
+import json
 import time
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import gemmi
 import numpy as np
 from apo_c_coordinate_screen import prepare, rank_sites
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
-from apo_c_pilot import now, read_json, sha
+from apo_c_pilot import now, open_catalog, read_json, sha
 from apo_c_site_run import query, site_path, writer_lock
 from holo_archive_runtime import durable_json
 from scipy.spatial import cKDTree
@@ -137,8 +138,9 @@ def real_site(case, holo, candidate, obs):
     )
 
 
-def audit_asset(source, metadata, assembly, model, asset, links=()):
-    rec = audit_delivery_assembly(source, metadata, assembly, model, asset, links)
+def audit_asset(source, metadata, assembly, model, asset, links=(), *, source_chain_names=False):
+    rec = audit_delivery_assembly(source, metadata, assembly, model, asset, links,
+                                  source_chain_names=source_chain_names)
     keys = [
         "source_identity_revision_and_hash_ok",
         "output_model_matches",
@@ -151,6 +153,38 @@ def audit_asset(source, metadata, assembly, model, asset, links=()):
     if not all(rec[k] for k in keys):
         raise ValueError(f"assembly export differs from fixed original: {rec}")
     return rec
+
+
+def sealed_holo_asset(catalog, case, holo):
+    """Resolve a sealed system whose deposited coordinates cover the full Assembly."""
+    with open_catalog(Path(catalog)) as db:
+        row = db.execute("SELECT error_message FROM run_item WHERE object_id=? AND stage='STRUCTURE_OBSERVATION' "
+                         "AND output_uri IS NOT NULL ORDER BY updated_at DESC,run_id DESC LIMIT 1",
+                         (case['id'],)).fetchone()
+    if row is None:
+        raise ValueError('Holo System ID is absent from the sealed catalog')
+    record = json.loads(row[0])
+    identity = case['identity']
+    if record['identity'] != identity or not all(
+        record['qc'].get(k) == 'PASS' for k in
+        ('coordinate_identity', 'experimental_fidelity', 'topology', 'partner_scope_qc')
+    ):
+        raise ValueError('sealed Holo identity or structure QC differs')
+    asset = record['files']['system_cif']
+    mapping_ref = record['files']['source_mapping']
+    mapping_path = Path(mapping_ref['path'])
+    if asset['path'] != case['system_uri'] or sha(mapping_path) != mapping_ref['sha256']:
+        raise ValueError('sealed Holo asset or source mapping differs')
+    mapping = read_json(mapping_path)
+    artifact = mapping['artifact']
+    if (any(mapping[k] != identity[k] for k in ('pdb_id', 'revision', 'source_sha256', 'assembly'))
+            or mapping['source_model'] != holo['model'] or artifact['model_ids'] != identity['model_scope']
+            or artifact['altloc_policy'] != identity['altloc_scope'] or artifact['sha256'] != asset['sha256']
+            or mapping['partner_member_identities'] != identity['target_residue_instances']
+            or sorted(mapping['binding_protein_instances']) != sorted(x[0] for x in identity['binding_instances'])
+            or artifact.get('output_instances')):
+        raise ValueError('sealed Holo source mapping does not match the requested untransformed assembly')
+    return {'path': asset['path'], 'qc': {'sha256': asset['sha256']}, 'source_mapping': mapping_ref}
 
 
 def independent_domain(holo, holo_path, candidate_path, proof):
@@ -207,7 +241,7 @@ def independent_domain(holo, holo_path, candidate_path, proof):
     }
 
 
-def deliver_pair(root, sid, p):
+def deliver_pair(root, sid, p, *, reuse_sealed_holo=False):
     site = site_path(root, sid)
     folder, pth = site / "deliveries", site / "screen" / p
     folder.mkdir(parents=True, exist_ok=True)
@@ -218,6 +252,8 @@ def deliver_pair(root, sid, p):
         prior = read_json(checked)
         if prior["system_id"] != sid or prior["pdb"] != p:
             raise ValueError("pair receipt belongs to another site")
+        if prior.get('reuse_sealed_holo', False) != reuse_sealed_holo:
+            raise ValueError('use a separate delivery directory for the sealed Holo comparison')
         for path, checksum in prior["file_sha256"].items():
             if sha(Path(path)) != checksum:
                 raise ValueError(f"verified file changed: {path}")
@@ -244,7 +280,8 @@ def deliver_pair(root, sid, p):
     evidence["screen_sha256"] = fingerprint
     durable_json(asset_record, evidence)
     row = {"pdb": p, "evidence_path": str(asset_record)}
-    delivered = auto.deliver_observations(case, holo, prepared, [row], folder)
+    sealed = sealed_holo_asset(read_json(root / 'run.json')['catalog'], case, holo) if reuse_sealed_holo else None
+    delivered = auto.deliver_observations(case, holo, prepared, [row], folder, verified_holo_asset=sealed)
     if len(delivered) != len(result["copies"]):
         raise ValueError("accepted copy omitted")
     for v in delivered:
@@ -287,7 +324,8 @@ def deliver_pair(root, sid, p):
         ]
         for src, md, asm, m, asset, links in checks:
             if asset["path"] not in assets:
-                assets[asset["path"]] = audit_asset(src, md, asm, m, asset, links)
+                assets[asset["path"]] = audit_asset(src, md, asm, m, asset, links,
+                                                   source_chain_names=asset is sealed)
         e, o = next(
             (entity, raw)
             for entity in evidence["entities"]
@@ -327,6 +365,10 @@ def deliver_pair(root, sid, p):
     receipt = dict(system_id=sid, pdb=p, screen_sha256=fingerprint, records=records, audits=audits,
                    assets=assets, file_sha256={f: sha(Path(f)) for f in (*assets, str(asset_record))},
                    verified_utc=first_verified or now())
+    if sealed:
+        receipt['reuse_sealed_holo'] = True
+        locator = sealed['source_mapping']
+        receipt['file_sha256'][locator['path']] = locator['sha256']
     durable_json(checked, receipt)
     return receipt
 
