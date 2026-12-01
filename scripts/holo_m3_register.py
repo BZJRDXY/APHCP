@@ -352,8 +352,9 @@ def review_group(group):
 def canonical_id(prefix,data):return f'{prefix}:{digest(data)[:28]}'
 
 
-def index_review_results(registry_root, stamp, reports, seal, path_to_results, begin, elapsed):
-    dbpath=database(registry_root); migrate(dbpath)
+def index_review_results(registry_root, stamp, reports, seal, path_to_results, begin, elapsed, *, work_db=None):
+    dbpath=work_db if work_db is not None else database(registry_root)
+    migrate(dbpath)
     label=registry_root.name; task=label+'-register'; run=label+'-run'; cv=RULE+':'+digest(seal)[:16]
     at=utc_now(); tally=Counter(r['disposition'] for r in reports)
     out_hash=sha(path_to_results)
@@ -450,7 +451,7 @@ def frozen_registry_root(root, run, *, create=False):
     return batch
 
 
-def seed_registry(root,current,args):
+def seed_registry(root,current,args, *, hasher=sha):
     if not args.seed_run:return None
     source=args.seed_run.resolve(strict=True)
     require(source!=current,'cannot_seed_from_current_run')
@@ -469,7 +470,11 @@ def seed_registry(root,current,args):
                             read(source/'catalog_receipt.json') == json.loads(record[1]), 'seed_catalog_manifest_mismatch')
                     break
             require(record, 'seed_run_manifest_missing')
-    return db.resolve(),sha(db)
+    checksum=hasher(db)
+    nvme_commit=source/'nvme_commit.json'
+    if nvme_commit.is_file():
+        require(checksum==read(nvme_commit)['sha256'],'nvme_seed_commit_hash_differs')
+    return db.resolve(),checksum
 
 
 def clone_sealed_registry(source, target):
@@ -547,7 +552,7 @@ def review_groups(groups,jobs):
                           'entries':[row for _,row in sorted(per_entry.items())]}
 
 
-def execute(args):
+def execute(args, *, work_db=None, validated_seed=None):
     start=time.monotonic(); begin=utc_now(); root=args.root.resolve(); r=args.run.resolve(); ig=frozen_registry_root(root,r,create=not args.review_only)
     inp=args.manifest.resolve(); config=read(inp)
     incremental=isinstance(config,dict) and 'schema' in config
@@ -562,7 +567,7 @@ def execute(args):
         base,annotations,deltas=pool_rows(ref,chem,keys)
     deps=Path(__file__).resolve().parent
     runtime={k:importlib.metadata.version(k) for k in ['gemmi','numpy','scipy']} | {'python':sys.version.split()[0]}
-    seed=seed_registry(root,r,args)
+    seed=validated_seed if validated_seed is not None else seed_registry(root,r,args)
     seal={'stage':STATE,'rule':RULE,'manifest':str(inp),'manifest_sha256':sha(inp),'code_sha256':sha(__file__),
           'workspace_git_head':args.git_head,'runtime':runtime,'dependencies':{
           str(x.relative_to(deps)):sha(x) for x in sorted([*deps.glob('holo*.py'),*deps.glob('src/aphcp_control/*.py'),*deps.glob('migrations/*.sql')])},
@@ -590,10 +595,10 @@ def execute(args):
     if not current:write(data,results)
     if not seal_path.exists():write(seal_path,seal)
     clock=time.monotonic()
-    if seed:
+    if seed and work_db is None:
         recover_empty_registry(database(ig),(r/'registration_receipt.json', r/'phase_receipt.json',r/'catalog_receipt.json'))
         if not database(ig).exists(): clone_sealed_registry(seed[0],database(ig))
-    counts_db,db_reuse=index_review_results(ig,seal_path,results,seal,data,begin,round(time.monotonic()-start,3))
+    counts_db,db_reuse=index_review_results(ig,seal_path,results,seal,data,begin,round(time.monotonic()-start,3),work_db=work_db)
     timing['registry_wall_s']=round(time.monotonic()-clock,3)
     write(r/('rerun_review_timing.json' if db_reuse else 'per_pdb_m3_timing.json'),timing)
     states={'input_candidate_count':len(manifest),'input_entry_count':len({x[1] for x in manifest}),'dispositions':counts,
@@ -604,7 +609,10 @@ def execute(args):
             'prior_review_checks_reused':reused,'database_registration_reused':db_reuse,'coordinate_downloads':0,'coordinate_writes':0,
             'analysis_seconds':round(time.monotonic()-start,3),'registry_counts':counts_db,'registry_path':str(database(ig)),
             'results_path':str(data),'results_sha256':sha(data),'manifest_sha256':seal['manifest_sha256'],'status':STATE}
-    write(r/('rerun_receipt.json' if db_reuse else 'registration_receipt.json'),states);print(raw_json(states))
+    if work_db is None:
+        write(r/('rerun_receipt.json' if db_reuse else 'registration_receipt.json'),states)
+        print(raw_json(states))
+    return states
 
 
 def recorded_assessments(db, runs, *, system=None, pdb=None):

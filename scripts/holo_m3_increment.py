@@ -120,12 +120,16 @@ def stage(a, root, run, m2, seed, keep, previous_successes):
     manifest = run/'registration_input.json'
     once(manifest,{'schema':'aphcp-m3-increment-v1','candidate_evidence':file_ref(in_f,(run,)),
                    'chemistry':file_ref(out_f,(run,)), 'review_count':len(nominations),'review_candidates':nominations})
-    if nominations:
+    fast_result = None
+    if getattr(a,'registry_scratch',None) or (run/'nvme_commit.json').is_file():
+        from holo_m3_fast_registry import fast_phase
+        fast_result = fast_phase(a, root, run, seed, manifest, in_f, out_f, bool(nominations))
+    if fast_result is None and nominations:
         here = Path(__file__).resolve().parent
         subprocess.run([sys.executable,'-B',str(here/'holo_m3_register.py'),'register','--root',str(root),
                         '--run',str(run),'--manifest',str(manifest),'--git-head',a.git_head,'--jobs',str(a.jobs),
                         '--seed-run',str(seed)],check=True,pass_fds=owner_lease(a))
-    catalog = append_increment(root,run,seed,in_f,out_f,a.git_head)
+    catalog = fast_result if fast_result is not None else append_increment(root,run,seed,in_f,out_f,a.git_head)
     review_file = run/'review_results.json'
     reviews = read(review_file) if review_file.is_file() else []
     m2_retry = {p for p, row in evidence['entry_evidence'].items() if row['state']=='TECHNICAL_FAILURE'} | {
@@ -217,6 +221,7 @@ if __name__=='__main__':
     parser.add_argument('--archive-slots',type=Path); parser.add_argument('--archive-limit',type=int,default=24)
     parser.add_argument('--archive-ancillary',type=int,default=6); parser.add_argument('--primary-budget',type=float,default=30)
     parser.add_argument('--stream-build',action='store_true')
+    parser.add_argument('--registry-scratch',type=Path,help='Use a separate filesystem for SQLite work, then seal on the data disk')
     parser.add_argument('--batch',required=True)
     parser.add_argument('--expected-entries',type=int,required=True)
     parser.add_argument('--git-head',required=True)

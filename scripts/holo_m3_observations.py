@@ -218,17 +218,19 @@ def build(args):
     print(json.dumps(receipt))
 
 
-def append_increment(root, run, seed, evidence_path, chemistry_path, git_head):
+def append_increment(root, run, seed, evidence_path, chemistry_path, git_head, *, work_db=None, validated_seed=None):
     """Append one increment to its isolated copy of the previous catalog."""
     from types import SimpleNamespace
     from holo_m3_register import clone_sealed_registry
 
     started = time.monotonic()
-    dbpath = database(frozen_registry_root(root, run, create=True))
-    seed_path, seed_hash = seed_registry(root, run, SimpleNamespace(seed_run=seed))
-    recover_empty_registry(dbpath,(run/'phase_receipt.json',run/'catalog_receipt.json',run/'registration_receipt.json'))
-    if not dbpath.exists():
-        clone_sealed_registry(seed_path, dbpath)
+    registry = database(frozen_registry_root(root, run, create=True))
+    seed_path, seed_hash = validated_seed if validated_seed is not None else seed_registry(root, run, SimpleNamespace(seed_run=seed))
+    dbpath = work_db if work_db is not None else registry
+    if work_db is None:
+        recover_empty_registry(dbpath,(run/'phase_receipt.json',run/'catalog_receipt.json',run/'registration_receipt.json'))
+        if not dbpath.exists():
+            clone_sealed_registry(seed_path, dbpath)
     label = run.name + '-observations'
     data = read(evidence_path)
     reviews_path = run/'review_results.json'
@@ -282,10 +284,10 @@ def append_increment(root, run, seed, evidence_path, chemistry_path, git_head):
             duration = round(time.monotonic()-started, 3)
             receipt = {'status': 'OBSERVATIONS_STAGED', 'source_rows': len(data['candidates']),
                        'input_entries': len(data['entries']), 'queryable_systems': canonical_count, 'outcomes': dict(labels),
-                       'registry': str(dbpath), 'seed_sha256': seed_hash, 'elapsed_s': duration}
+                       'registry': str(registry), 'seed_sha256': seed_hash, 'elapsed_s': duration}
             db.execute("UPDATE run SET end_time_utc=?,elapsed_seconds=?,success_records=?,uncertain_records=?,error_summary=? WHERE id=?",
                        (utc_now(), duration, canonical_count, labels['REVIEW']+labels['OBSERVED'], json.dumps(receipt), label))
-    if not (run/'catalog_receipt.json').exists():
+    if work_db is None and not (run/'catalog_receipt.json').exists():
         write(run/'catalog_receipt.json', receipt)
     return receipt
 

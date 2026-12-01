@@ -341,6 +341,8 @@ def stage_batch(a, run, label, rows, seed, preflight, *, recovered_m2=None):
                          *(v for fd in a.owner_fds for v in ('--controller-lease-fd',str(fd))) ]
         if recovered_m2 is not None:
             command.append('--adopt-m2')
+        if label==getattr(a,'registry_scratch_batch',None):
+            command += ['--registry-scratch',str(a.registry_scratch)]
         if getattr(a,'pipeline',False):
             command.append('--stream-build')
         def pump():
@@ -513,6 +515,9 @@ def rolling(a):
         config['reuse_unsealed_m2']=True
     if getattr(a,'pipeline',False):
         config['pipeline']=True
+    if getattr(a,'registry_scratch_batch',None):
+        config.update(registry_scratch=str(a.registry_scratch.resolve()),
+                      registry_scratch_batch=a.registry_scratch_batch)
     feed_name=getattr(a,'source_feed',None); feed=None
     feed_reserve=(getattr(a,'feed_reserve',None) or 6) if feed_name else 0
     require(a.archive_ancillary<a.fetch_jobs-feed_reserve,'source_feed_leaves_no_primary_archive_slots')
@@ -1003,6 +1008,8 @@ def main():
     p.add_argument('--reuse-unsealed-m2',action='store_true',help='Recover the predecessor’s unsealed partition from its completed M2 evidence')
     p.add_argument('--primary-budget',type=float,default=30)
     p.add_argument('--pipeline',action='store_true',help='Overlap verified source and structure work, including one successor')
+    p.add_argument('--registry-scratch',type=Path,help='Separate filesystem for a single trial batch')
+    p.add_argument('--registry-scratch-batch',help='The one primary batch to try on registry scratch (for example b0374)')
     p.add_argument('--source-feed',help='Read an optional live cache with a holo-m2-prefetch Run name')
     p.add_argument('--feed-reserve',type=int,help='Reserve slots for the external feed within --fetch-jobs (default: 6)')
     p.add_argument('--archive-ancillary',type=int,default=6)
@@ -1025,6 +1032,8 @@ def main():
         a.max_retries>6 or a.balance_budget<1 or not 1<=a.retry_jobs<=a.archive_ancillary<a.fetch_jobs or
         (a.reuse_unsealed_m2 and (not a.continue_from or a.retry_only)) or
         (a.prioritize_main_batches and (not a.stop_after_partition or not a.balance_retries)) or
+        (bool(a.registry_scratch)!=bool(a.registry_scratch_batch)) or
+        (a.registry_scratch_batch and (a.retry_only or not re.fullmatch(r'b[0-9]{4}',a.registry_scratch_batch))) or
         (a.source_feed and not a.stop_after_partition) or
         (a.feed_reserve is not None and (not a.source_feed or a.feed_reserve<1)) or
         (a.max_main_batches is not None and a.max_main_batches<1) or
