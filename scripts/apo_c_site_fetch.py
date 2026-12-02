@@ -162,7 +162,7 @@ def validate_online_bundle():
     """Fail before writing a run when the online screening bundle is incomplete."""
     try:
         from apo_c_coordinate_screen import screen
-        from verify_apo_c_coordinate_screen import deliver_pair
+        from verify_apo_c_coordinate_screen import _native_receipt as deliver_pair
     except (ImportError, AttributeError) as error:
         raise RuntimeError(
             "online Apo screening bundle is incomplete: "
@@ -179,6 +179,7 @@ class DeliveryGeometryRejected(ValueError):
 
 
 def publish_pair(root, sid, pdb, deliver_pair):
+    from apo_c_use_decisions import UsePolicyError, current_decisions
     from apo_c_holo_reference import HoloReferenceFileError
 
     folder = root / 'by_site' / sid.replace(':', '_')
@@ -188,13 +189,18 @@ def publish_pair(root, sid, pdb, deliver_pair):
     if rejected.is_file() and read_json(rejected).get('screen_sha256') == fingerprint:
         return None
     try:
+        current_decisions(root)
         receipt = deliver_pair(root, sid, pdb)
-    except HoloReferenceFileError as error:
+        # A worker can complete after the controlling evidence changes. Raw
+        # receipts contain observations; publication must use current eligibility.
+        view = current_decisions(root).receipt(receipt) if receipt is not None else None
+    except (HoloReferenceFileError, UsePolicyError) as error:
         previous = read_json(technical) if technical.is_file() else {}
-        durable_json(technical, dict(system_id=sid, pdb=pdb, screen_sha256=fingerprint,
-                                    status='RETRYABLE_TECHNICAL', reason=error.reason, path=error.path,
-                                    expected_sha256=error.expected_sha256, updated_utc=now(),
-                                    attempts=previous.get('attempts', 0) + 1))
+        details = error.as_receipt() if isinstance(error, UsePolicyError) else {
+            'status': 'RETRYABLE_TECHNICAL', 'reason': error.reason, 'path': error.path,
+            'expected_sha256': error.expected_sha256}
+        durable_json(technical, dict(details, system_id=sid, pdb=pdb, screen_sha256=fingerprint,
+                                    updated_utc=now(), attempts=previous.get('attempts', 0) + 1))
         return None
     except DeliveryGeometryRejected as error:
         durable_json(rejected, dict(system_id=sid, pdb=pdb, screen_sha256=fingerprint,
@@ -202,7 +208,7 @@ def publish_pair(root, sid, pdb, deliver_pair):
         technical.unlink(missing_ok=True)
         return None
     technical.unlink(missing_ok=True)
-    return receipt
+    return view if view and view['records'] else None
 
 
 def exit_with_controller(controller_pid):
@@ -221,7 +227,7 @@ def exit_with_controller(controller_pid):
 def readback_one(root, sid, pdb):
     # This worker may outlive an abruptly killed controller. The next process
     # must serialize writes to the same site's shared Holo assembly.
-    from verify_apo_c_coordinate_screen import deliver_pair
+    from verify_apo_c_coordinate_screen import _native_receipt as deliver_pair
     with writer_lock(root / 'by_site' / sid.replace(':', '_') / 'deliveries' / '.publish.lock'):
         receipt = publish_pair(root, sid, pdb, deliver_pair)
     return receipt['verified_utc'] if receipt is not None else None
@@ -230,7 +236,10 @@ def readback_one(root, sid, pdb):
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None,
                     *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False,
                     release_retry_slot=False, deferred_sites=None):
+    from apo_c_use_decisions import current_decisions, verified_view
+
     screen, deliver_pair = validate_online_bundle()
+    current_decisions(root)
     clock, start = time.monotonic(), now()
     start_epoch = datetime.fromisoformat(started_utc or start).timestamp()
     stop = pause or (lambda: False)
@@ -249,12 +258,29 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     resolved, first, delivered = {}, {}, {}
 
     def remember(sid, pdb, stamp):
+        if not verified_view(root, sid, pdb)['records']:
+            return
         event = dict(system_id=sid, pdb=pdb, pair_verified_utc=stamp,
                      observed_this_invocation_s=round(time.monotonic()-clock, 4),
                      seconds_since_run_start=round(datetime.fromisoformat(stamp).timestamp()-start_epoch, 4))
         delivered[sid, pdb] = event
         if sid not in first or (stamp, pdb) < (first[sid]['pair_verified_utc'], first[sid]['pdb']):
             first[sid] = event
+
+    def refresh_first():
+        current = current_decisions(root)
+        removed = False
+        for sid, pdb in list(delivered):
+            if sid not in current.rules:
+                continue
+            receipt = root / 'by_site' / sid.replace(':', '_') / 'deliveries' / (pdb + '.verified.json')
+            if not current.receipt(read_json(receipt))['records']:
+                del delivered[sid, pdb]
+                removed = True
+        if removed:
+            first.clear()
+            for event in sorted(delivered.values(), key=lambda row: (row['pair_verified_utc'], row['pdb'])):
+                first.setdefault(event['system_id'], event)
 
     for f in root.glob('by_site/*/deliveries/*.verified.json'):
         receipt = read_json(f)
@@ -320,6 +346,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             running[kind] += 1
 
         def next_cold():
+            refresh_first()
             if not priority:
                 if cache_pending or running['cache'] or any(local_work.values()):
                     return None
@@ -461,6 +488,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     technical = [read_json(p) for p in sorted(root.glob('by_site/*/deliveries/*.technical.json'))]
     for gap in technical:
         delivered.pop((gap['system_id'], gap['pdb']), None)
+    refresh_first()
     first.clear()
     for event in sorted(delivered.values(), key=lambda event: (event['pair_verified_utc'], event['pdb'])):
         first.setdefault(event['system_id'], event)

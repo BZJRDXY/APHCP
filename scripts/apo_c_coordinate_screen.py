@@ -20,6 +20,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import groupby
 from apo_c_site_run import initialize, query, site_path, writer_lock, outside_xray_scope
+from apo_c_use_decisions import UsePolicyError, current_decisions
 from holo_archive_runtime import durable_json
 from pathlib import Path
 
@@ -76,7 +77,9 @@ def coordinate_metrics(holo, prepared, structure, obs, alignment):
         "pocket_total": len(target_positions),
         "altloc_policy": "positive-occupancy CA with greatest occupancy, label as deterministic tie break",
     }
-    if len(ip) < 3 or np.linalg.matrix_rank(hxyz[ip] - hxyz[ip].mean(0)) < 2:
+    if len(ip) < 3 or any(
+        np.linalg.matrix_rank(points[ip] - points[ip].mean(0)) < 2 for points in (hxyz, cxyz)
+    ):
         return out
     rot, shift, chain_rmsd = pair.align_coordinates(hxyz, cxyz)
     displacements = np.linalg.norm(hxyz[ip] @ rot + shift - cxyz[ip], axis=1)
@@ -450,6 +453,13 @@ def screen(job):
 
 
 def screen_locked(job):
+    def effective(raw):
+        if raw['status'] != 'PASS':
+            return raw['status']
+        decisions = current_decisions(root)
+        identity = prepare(root, case_id)[1]['identity'] if case_id in decisions.rules else None
+        return decisions.screen(raw, identity)['status']
+
     root, case_id, pdb, entities, source, meta, prefilter, *assembly_budget = job
     site = site_path(root, case_id)
     location = site / "screen" / pdb
@@ -472,7 +482,7 @@ def screen_locked(job):
         ):
             raise ValueError(f"pinned input changed for {case_id} {pdb}")
         if previous == key and prior["status"] != "TECHNICAL" and not prior.get("copy_technical_gaps"):
-            return case_id, pdb, prior["status"]
+            return case_id, pdb, effective(prior)
     out = Path(tempfile.mkdtemp(prefix="attempt-", dir=attempts))
     try:
         result = examine(*job[:7], out, **({"max_assembly_instances": assembly_budget[0]} if assembly_budget else {}))
@@ -485,10 +495,11 @@ def screen_locked(job):
     tmp = location.parent / ("." + pdb + "-" + out.name)
     tmp.symlink_to(os.path.relpath(out, location.parent), target_is_directory=True)
     os.replace(tmp, location)
-    return case_id, pdb, result["status"]
+    return case_id, pdb, effective(result)
 
 
 def rank_sites(root, samples, counts, online=False):
+    decisions = current_decisions(root)
     result = {}
     for sample in samples:
         case = sample["case"]
@@ -501,6 +512,9 @@ def rank_sites(root, samples, counts, online=False):
         for record in records:
             if record["status"] != "PASS":
                 continue
+            record = decisions.screen(record, case["identity"])
+            if not record["copies"]:
+                continue
             if online:
                 pdb = record["pdb"]
                 site = site_path(root, sid)
@@ -510,10 +524,19 @@ def rank_sites(root, samples, counts, online=False):
                 technical = folder / (pdb + '.technical.json')
                 if technical.is_file() and read_json(technical).get('screen_sha256') == fingerprint:
                     continue
-                if not (success.is_file() and read_json(success).get("screen_sha256") == fingerprint):
+                raw_receipt = read_json(success) if success.is_file() else None
+                if raw_receipt is None or raw_receipt.get("screen_sha256") != fingerprint:
                     if rejected.is_file() and read_json(rejected).get("screen_sha256") == fingerprint:
                         continue
                     raise ValueError(f"missing delivery result for {sid} {pdb}")
+                if decisions.binding is not None:
+                    key = ("assembly", "model", "instance")
+                    view = decisions.receipt(raw_receipt)
+                    eligible = {tuple(row["apo_observation"][k] for k in key) for row in view["records"]}
+                    record["copies"] = [copy for copy in record["copies"] if tuple(copy[k] for k in key) in eligible]
+                    if not record["copies"]:
+                        continue
+            record["rank_components"] = list(order_key(record["copies"][0]))
             qualified.append(record)
         qualified.sort(key=lambda r: (r["rank_components"], r["pdb"]))
         ranked = []
@@ -532,11 +555,14 @@ def rank_sites(root, samples, counts, online=False):
 
 def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30,
                cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False,
-               release_retry_slot=False, defer_ineligible_holo=False, max_assembly_instances=128):
+               release_retry_slot=False, defer_ineligible_holo=False, max_assembly_instances=128,
+               require_use_policy=False):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
         validate_online_bundle()
+    binding = current_decisions(root, required=require_use_policy).binding
+    (root / "use_policy.technical.json").unlink(missing_ok=True)
     sources = read_json(root / "sources.json")
     meta = read_json(root / "metadata.json")
     samples = read_json(root / "sample.json")
@@ -554,6 +580,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
                 policy[name] = True
         if max_assembly_instances != 128:
             policy["max_assembly_instances"] = max_assembly_instances
+        if binding is not None:
+            policy["require_use_policy"] = True
         if policy_path.exists():
             previous = read_json(policy_path)
             started = previous["started_utc"]
@@ -565,7 +593,10 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
             started = now()
             if cache_before is None:
                 policy["cache_before"] = time.time()
-            write_json(policy_path, dict(started_utc=started, options=policy))
+            launch = dict(started_utc=started, options=policy)
+            if binding is not None:
+                launch["use_decisions"] = binding
+            durable_json(policy_path, launch)
         if resume:
             pause_path.unlink(missing_ok=True)
     queues = deque()
@@ -663,6 +694,8 @@ def main():
                         help="defer candidates serving only Holo targets outside the coordinate site's ligand scope")
     parser.add_argument("--max-assembly-instances", type=int, default=128,
                         help="expansion budget for a separately scoped supplement run")
+    parser.add_argument("--require-use-policy", action="store_true",
+                        help="require a version and SHA-256 registered in run.json")
     control = parser.add_mutually_exclusive_group()
     control.add_argument("--pause", action="store_true", help="stop dispatching and finish active work")
     control.add_argument("--status", action="store_true", help="show progress from persisted receipts")
@@ -675,6 +708,10 @@ def main():
     status_path = root / "online_status.json"
     pause_path = root / "pause.request.json"
     if args.pause or args.status:
+        gap = root / "use_policy.technical.json"
+        if args.status and gap.is_file():
+            print(json.dumps(read_json(gap)))
+            return
         if not policy_path.is_file():
             parser.error("no online Run policy found")
         if args.pause:
@@ -701,19 +738,27 @@ def main():
                               network_attempts=sum(1 for _ in root.glob("pinned_fetch/*/attempt-*/started.json")))))
         return
     with writer_lock(root / ".site-writer.lock"):
-        if args.resume:
-            if not policy_path.is_file():
-                parser.error("no online Run policy found")
-            options = read_json(policy_path)["options"]
-            if options["cache_runs"]:
-                options["cache_runs"] = Path(options["cache_runs"])
-            run_screen(root, online=True, resume=True, **options)
-        else:
-            run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
-                       args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before,
-                       args.fetch_order != "fixed", rounds=args.fetch_order == "rounds",
-                       async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot,
-                       defer_ineligible_holo=args.defer_ineligible_holo, max_assembly_instances=args.max_assembly_instances)
+        try:
+            if args.resume:
+                if not policy_path.is_file():
+                    parser.error("no online Run policy found")
+                options = read_json(policy_path)["options"]
+                if options["cache_runs"]:
+                    options["cache_runs"] = Path(options["cache_runs"])
+                if args.require_use_policy:
+                    options["require_use_policy"] = True
+                run_screen(root, online=True, resume=True, **options)
+            else:
+                run_screen(root, args.workers, args.prefilter_domain, args.fetch_missing, args.fetch_workers,
+                           args.max_fetch_attempts, args.fetch_deadline, args.apo_cache_runs, args.apo_cache_before,
+                           args.fetch_order != "fixed", rounds=args.fetch_order == "rounds",
+                           async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot,
+                           defer_ineligible_holo=args.defer_ineligible_holo,
+                           max_assembly_instances=args.max_assembly_instances, require_use_policy=args.require_use_policy)
+        except UsePolicyError as error:
+            gap = dict(error.as_receipt(), updated_utc=now())
+            durable_json(root / "use_policy.technical.json", gap)
+            parser.exit(2, json.dumps(gap) + "\n")
 
 
 if __name__ == "__main__":

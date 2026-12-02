@@ -93,12 +93,14 @@ def initialize(root, samples, meta, sources, prefilter):
               'code_sha256': {name: sha(Path(__file__).with_name(name+'.py')) for name in
                               ('apo_c_site_run', 'apo_c_discovery_routes', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
                                'apo_c_pilot', 'apo_c_union_triage', 'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
-                               'verify_apo_c_coordinate_screen', 'verify_apo_c_autopilot',
+                               'verify_apo_c_coordinate_screen', 'verify_apo_c_autopilot', 'apo_c_use_decisions',
                                'apo_c_holo_reference', 'holo_v1_export', 'holo_source_mapping')}}
     if review_sha := read_json(root / 'run.json').get('holo_role_review_sha256'):
         frozen['holo_role_review_sha256'] = review_sha
     if read_json(root / 'run.json').get('review_peripheral_nonpolymer'):
         frozen['review_peripheral_nonpolymer'] = True
+    if use_decisions := read_json(root / 'run.json').get('use_decisions'):
+        frozen['use_decisions'] = use_decisions
     record = root / 'site_inputs.json'
     if record.exists():
         if read_json(record) != frozen:

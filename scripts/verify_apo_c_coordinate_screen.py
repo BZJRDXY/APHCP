@@ -1,6 +1,7 @@
 """Export each accepted assembly and validate the actual pocket and coordinates."""
 
 import argparse
+import json
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from apo_c_holo_reference import HoloReferenceFileError, check_reference_file, r
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_run import query, site_path, writer_lock
+from apo_c_use_decisions import UsePolicyError, current_decisions
 from holo_archive_runtime import durable_json
 from scipy.spatial import cKDTree
 from verify_apo_c_autopilot import (
@@ -95,14 +97,16 @@ def real_site(case, holo, candidate, obs):
     rivals = []
     near = []
     projects = None
-    if len(ha) >= 3 and np.linalg.matrix_rank(np.asarray(ha) - np.mean(ha, axis=0)) >= 2:
+    if target_points and len(ha) >= 3 and all(
+        np.linalg.matrix_rank(np.asarray(points) - np.mean(points, axis=0)) >= 2 for points in (ha, ca)
+    ):
         # Gemmi superposition is a different implementation than the screening SVD.
         sup = gemmi.superpose_positions(
             [gemmi.Position(*v) for v in ca], [gemmi.Position(*v) for v in ha]
         )
-        projects = cKDTree(
-            np.array([list(sup.transform.apply(gemmi.Position(*p))) for p in target_points])
-        )
+        placed = np.array([list(sup.transform.apply(gemmi.Position(*p))) for p in target_points])
+        if np.isfinite(sup.rmsd) and np.isfinite(placed).all():
+            projects = cKDTree(placed)
     tree = cKDTree(candidate_site) if candidate_site else None
     if tree:
         for key, (op, rows) in ci.items():
@@ -134,6 +138,8 @@ def real_site(case, holo, candidate, obs):
         atom_names_observed=n_atoms,
         nonwater_near_pocket=near,
         projected_ligand_clashes=rivals,
+        target_projection=("UNLOCATABLE" if projects is None else
+                           "MEASURED_OVERLAP" if rivals else "MEASURED_NO_OVERLAP"),
         local_ca_rmsd_independent_A=None if projects is None else sup.rmsd,
     )
 
@@ -209,7 +215,7 @@ def independent_domain(holo, holo_path, candidate_path, proof):
     }
 
 
-def deliver_pair(root, sid, p):
+def _native_receipt(root, sid, p):
     site = site_path(root, sid)
     folder, pth = site / "deliveries", site / "screen" / p
     folder.mkdir(parents=True, exist_ok=True)
@@ -311,9 +317,9 @@ def deliver_pair(root, sid, p):
         extra = real_site(case, holo, v["apo_original"]["path"], o)
         measured = extra["local_ca_rmsd_independent_A"]
         saved = cp["geometry"].get("pocket_after_pocket_fit_A")
-        same_measure = (measured is None and saved is None) or (
-            measured is not None and saved is not None and abs(measured - saved) < 0.0002
-        )
+        # An unlocatable copy still has native observations. The current-use
+        # policy filters it independently of measurable copies of this pair.
+        same_measure = measured is None or (saved is not None and abs(measured - saved) < 0.0002)
         checks_ok = (
             all(
                 qc[k]
@@ -345,7 +351,14 @@ def deliver_pair(root, sid, p):
     return receipt
 
 
-def audit_run(root, controls):
+def deliver_pair(root, sid, p):
+    current_decisions(root)
+    raw = _native_receipt(root, sid, p)
+    return current_decisions(root).receipt(raw)
+
+
+def audit_run(root, controls, *, require_use_policy=False):
+    decisions = current_decisions(root, required=require_use_policy)
     rank = read_json(root / "site_ranking.json")
     all_deliveries, site_entries, audits, challenge = [], [], [], []
     vetoes = []
@@ -365,8 +378,9 @@ def audit_run(root, controls):
         accepted = []
         for spec in rank[sid]:
             p = spec["pdb"]
-            pair = publish_pair(root, sid, p, deliver_pair)
+            pair = publish_pair(root, sid, p, _native_receipt)
             if pair is None:
+                current_decisions(root, expected=decisions.binding, required=require_use_policy)
                 vetoes.append([sid, p])
                 continue
             accepted.append((spec, pair))
@@ -382,6 +396,7 @@ def audit_run(root, controls):
         for spec, pair in accepted:
             rank_no = ranks.setdefault(spec['rank'], 1 + sum(n for k, n in ties.items() if k < spec['rank']))
             records.extend(dict(v, rank=rank_no, tied_entries=ties[spec['rank']]) for v in pair['records'])
+        current_decisions(root, expected=decisions.binding, required=require_use_policy)
         durable_json(folder / "pairs.json", records)
         for control in (c for c in controls if c.get("system_id") == sid or (not c.get("system_id") and c["holo"] == h)):
             p, expected = control["pdb"], control["expected"]
@@ -426,6 +441,7 @@ def audit_run(root, controls):
     if vetoes:
         from collections import Counter
         rank_sites(root, samples, Counter(pdbs), online=True)
+    current_decisions(root, expected=decisions.binding, required=require_use_policy)
     durable_json(
         root / "delivery_audit.json",
         dict(
@@ -438,6 +454,7 @@ def audit_run(root, controls):
             copies=audits,
             assembly_assets=list(assets.values()),
             controls=challenge,
+            use_evidence_binding=decisions.binding,
             readback_vetoes=sorted((v['system_id'], v['pdb']) for v in
                                   (read_json(p) for p in root.glob('by_site/*/deliveries/*.rejected.json'))),
             pending_technical_deliveries=[read_json(p) for p in
@@ -451,10 +468,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--controls", type=Path, help="Independent controls used only after screening")
+    parser.add_argument("--require-use-policy", action="store_true",
+                        help="require the same registered decision artifact as screening")
     args = parser.parse_args()
     root = args.run.resolve()
     with writer_lock(root / ".site-writer.lock"):
-        audit_run(root, read_json(args.controls) if args.controls else [])
+        try:
+            audit_run(root, read_json(args.controls) if args.controls else [],
+                      require_use_policy=args.require_use_policy)
+        except UsePolicyError as error:
+            gap = dict(error.as_receipt(), updated_utc=now())
+            durable_json(root / "use_policy.technical.json", gap)
+            parser.exit(2, json.dumps(gap) + "\n")
+        (root / "use_policy.technical.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
