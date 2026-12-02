@@ -364,7 +364,9 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
                     if observation.get("status") == "ACTUAL_CONTACTS_MEASURED":
                         proof = deposited_copy_proof(root, prepared, hsite, block, entity, observation) if hsite else None
                         observation["deposited_identity_proof"] = proof
-        decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True)
+        peripheral = read_json(root / 'run.json').get('review_peripheral_nonpolymer', False)
+        decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True,
+                                            **({'review_peripheral_nonpolymer': True} if peripheral else {}))
         ev["scientific_decision"] = decision
         observations = [
             (e, o) for e in ev.get("entities", []) for o in e.get("assembly_observations", [])

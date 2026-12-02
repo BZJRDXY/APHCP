@@ -673,7 +673,99 @@ def coordinate_target_blockers(holo):
     return blockers
 
 
-def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False):
+def peripheral_nonpolymer_evidence(holo_structure, candidate, holo_geometry, obs, facts, block):
+    """Require consistent local projections and observed atoms around the complete target."""
+    hop, hres, members, _, holo_assembly, receptor = holo_geometry
+    if len(members) != 1 or facts['occupied_subsites'] or facts['site_metal_coordination']:
+        return []
+    member, target, footprint = members[0]
+    contacts = facts['unresolved_nonwater_contacts']
+    if any(c['kind'] != 'nonpolymer' or c['component'] == member['component'] for c in contacts):
+        return []
+    assembly = assembly_instances(candidate, str(obs['assembly']), candidate[0], include_water=True)
+    cop, _, rows = assembly[obs['instance']]
+    cres = residue_index(rows)
+    hseq = ''.join(get_sequence(holo_structure, holo_assembly[receptor][2]))
+    cseq = ''.join(get_sequence(candidate, rows))
+    if hseq == cseq:
+        offset = 0
+    elif cseq.count(hseq) == 1:
+        offset = cseq.index(hseq)
+    elif hseq.count(cseq) == 1:
+        offset = -hseq.index(cseq)
+    else:
+        return []
+    mapped = {r['holo_label_seq']: r['candidate_label_seq'] for r in obs['mapped_site']}
+    if footprint != set(mapped) or any(i + offset != j for i, j in mapped.items()):
+        return []
+
+    anchors = []
+    for i in sorted(hres):
+        j = i + offset
+        if j not in cres or hres[i][1].name != cres[j][1].name:
+            continue
+        atoms = [[a['xyz'] for a in positive_heavy(res, op) if a['name'] == 'CA' and not a['altloc']]
+                 for res, op in ((hres[i][1], hop), (cres[j][1], cop))]
+        if all(len(group) == 1 for group in atoms):
+            h, c = (group[0] for group in atoms)
+            anchors.append((i, float(target.query(h)[0]), h, c))
+
+    def project(rows):
+        if len(rows) < 4:
+            return None
+        x, y = (np.asarray(points) for points in zip(*[(a[2], a[3]) for a in rows]))
+        if min(np.linalg.matrix_rank(p - p.mean(0)) for p in (x, y)) < 2:
+            return None
+        rotation, shift, rmsd = align_coordinates(x, y)
+        if rmsd <= 1:
+            return target.data @ rotation + shift
+        return None
+
+    local = [a for a in anchors if a[0] in footprint]
+    projection = project(local)
+    if projection is None:
+        return []
+    fits = [(len(local), projection)]
+    for shell in (6., 8., 10., 12.):
+        extra = [a for a in anchors if a[1] <= shell or a[0] in footprint]
+        if len(extra) == len(local):
+            continue
+        probe = project(extra)
+        if probe is not None and np.max(np.linalg.norm(probe - projection, axis=1)) <= 1:
+            fits.append((len(extra), probe))
+            break
+    if len(fits) != 2:
+        return []
+    probes = [cKDTree(points) for _, points in fits]
+    evidence = []
+    for instance, (op, _, residues) in assembly.items():
+        for author, residue in residues:
+            if residue.is_water() or (instance == obs['instance'] and residue.entity_type == gemmi.EntityType.Polymer):
+                continue
+            atoms = [a for a in residue if not a.element.is_hydrogen]
+            if not atoms:
+                continue
+            points = [list(op.transform.apply(a.pos)) for a in atoms]
+            distances = [float(min(probe.query(points)[0])) for probe in probes]
+            if min(distances) <= 4:
+                return []
+            for contact in contacts:
+                if (contact['instance'], contact['author_chain'], contact['author_seq'], contact['component']) != (
+                        instance, author, str(residue.seqid), residue.name):
+                    continue
+                names = ccd_heavy_atoms(block, residue.name)
+                if (len(atoms) < 3 or sorted(a.name for a in atoms) != names
+                        or any(a.occ < .95 or a.altloc not in ('\0', ' ', '.', '?') for a in atoms)
+                        or min(distances) <= 5):
+                    return []
+                evidence.append(contact | {'basis': 'PERIPHERAL_NONPOLYMER_STABLE_LOCAL_FITS',
+                                           'projection_anchor_counts': [n for n, _ in fits],
+                                           'component_distance_to_projected_target_A': [round(d, 4) for d in distances]})
+    return evidence if len(evidence) == len(contacts) else []
+
+
+def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False,
+                     review_peripheral_nonpolymer=False):
     rule = COORDINATE_SITE_RULE if coordinate_site else RULE
     if evidence['status'] != 'SOURCE_AND_ENTITY_READ':
         technical = evidence['status'] not in {'SOURCE_ENTITY_NOT_RESOLVED', 'SOURCE_REVISION_CONFLICT_REQUIRES_REVIEW'}
@@ -781,6 +873,12 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
                 reasons.append('EXPERIMENT_PREPARATION_CONTEXT_REQUIRES_REVIEW')
             if experimental['method'] != 'X-RAY DIFFRACTION' or len(structure) != 1 or len(hs) != 1:
                 reasons.append('METHOD_OR_MODEL_OUTSIDE_ORDINARY_SCOPE')
+            if review_peripheral_nonpolymer and reasons == ['NONWATER_CONTACT_IN_MAPPED_SITE'] and not has_altlocs:
+                peripheral = peripheral_nonpolymer_evidence(hs, structure, hgeom, obs, facts, block)
+                if peripheral:
+                    facts['noncompetitive_companions'].extend(peripheral)
+                    facts['unresolved_nonwater_contacts'] = []
+                    reasons.clear()
             site_status = ('OCCUPIED' if facts['occupied_subsites'] else
                            'INCOMPLETE' if missing or not complete_target else
                             'UNRESOLVED' if (not identity or altloc_pending

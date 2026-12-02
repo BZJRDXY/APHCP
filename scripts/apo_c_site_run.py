@@ -97,6 +97,8 @@ def initialize(root, samples, meta, sources, prefilter):
                                'apo_c_holo_reference', 'holo_v1_export', 'holo_source_mapping')}}
     if review_sha := read_json(root / 'run.json').get('holo_role_review_sha256'):
         frozen['holo_role_review_sha256'] = review_sha
+    if read_json(root / 'run.json').get('review_peripheral_nonpolymer'):
+        frozen['review_peripheral_nonpolymer'] = True
     record = root / 'site_inputs.json'
     if record.exists():
         if read_json(record) != frozen:
