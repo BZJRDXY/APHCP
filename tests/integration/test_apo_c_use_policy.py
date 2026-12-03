@@ -8,7 +8,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
-from apo_c_use_decisions import UsePolicyError, controlled_locator, current_decisions, current_index, holo_key
+from apo_c_component_routes import COFACTOR
+from apo_c_site_guard import NEIGHBORHOOD_VERSION
+from apo_c_use_decisions import UseDecisions, UsePolicyError, controlled_locator, current_decisions, current_index, holo_key
 
 
 SID = "holo:9AAA:sample"
@@ -89,3 +91,76 @@ def test_retained_locator_and_index_apply_the_same_copy_specific_use(tmp_path):
             controlled_locator(tmp_path, dict(locator, copy=record["apo_observation"]), policy)
     assert controlled_locator(tmp_path, dict(locator, copy=records[2]["apo_observation"]), policy)[
         "empty_site_use"]["status"] == "ELIGIBLE"
+
+
+@pytest.mark.parametrize("scope, version, retained, status, reason", [
+    ("OBSERVED_COMPETING_NEIGHBORHOOD", NEIGHBORHOOD_VERSION, False,
+     "EXCLUDED", "OBSERVED_COMPETING_NEIGHBORHOOD"),
+    ("OBSERVED_COMPETING_NEIGHBORHOOD", NEIGHBORHOOD_VERSION, True,
+     "EXCLUDED", "OBSERVED_COMPETING_NEIGHBORHOOD"),
+    ("OBSERVED_COMPETING_NEIGHBORHOOD", "obsolete", False,
+     "HOLD_NEIGHBORHOOD", "RETAINED_COFACTOR_NOT_ESTABLISHED"),
+    ("NO_COMPETING_NEIGHBORHOOD_OBSERVED", NEIGHBORHOOD_VERSION, False,
+     "HOLD_NEIGHBORHOOD", "RETAINED_COFACTOR_NOT_ESTABLISHED"),
+    ("NO_COMPETING_NEIGHBORHOOD_OBSERVED", NEIGHBORHOOD_VERSION, True, "ELIGIBLE", None),
+])
+def test_competing_neighborhood_takes_priority_over_unresolved_cofactor(scope, version, retained, status, reason):
+    policy = UseDecisions(dict(schema_version=1, version="test-v1", decisions=[],
+                               site_guards={"neighborhood": NEIGHBORHOOD_VERSION}), binding={})
+    record = {
+        "system_id": SID, "candidate": "9AAB", "readback_route": COFACTOR,
+        "holo_identity": {"revision": "1.1", "source_sha256": "a" * 64, "assembly": "1",
+                          "model_scope": [1], "target_residue_instances": [["1.C", "XYZ"]]},
+        "apo_original": {"revision": "1.1", "sha256": "b" * 64},
+        "apo_observation": {"assembly": "1", "model": 1, "instance": "1.A"},
+    }
+    audit = {
+        "neighborhood_version": version, "target_projection": "MEASURED_NO_OVERLAP",
+        "candidate_neighborhood": {"status": scope},
+        "holo_neighborhood": {"status": "SINGLE_RECEPTOR_SCOPE_OBSERVED"},
+        "retained_cofactor": {"fixture": True} if retained else None,
+    }
+    use = policy.record(record, audit)["empty_site_use"]
+    assert (use["status"], use["reason"]) == (status, reason)
+    assert use.get("retained_cofactor_status") == (None if retained else "NOT_ESTABLISHED")
+
+
+def test_measured_polymer_overlap_withholds_only_affected_copies(tmp_path):
+    policy_doc = dict(schema_version=1, version="crystal-review-test", decisions=[],
+                      site_guards={"neighborhood": NEIGHBORHOOD_VERSION})
+    digest = save(tmp_path / "use_decisions.json", policy_doc)
+    save(tmp_path / "run.json", {"use_decisions": {"version": policy_doc["version"], "sha256": digest}})
+    save(tmp_path / "discovery_outcomes.json", {SID: {}})
+    identity = dict(revision="1.1", source_sha256="a" * 64, assembly="1",
+                    model_scope=[1], target_residue_instances=[["1.C", "XYZ"]])
+    records = [
+        dict(system_id=SID, candidate="9AAB", holo_identity=identity,
+             apo_original={"revision": "1.1", "sha256": "b" * 64},
+             apo_observation={"assembly": "1", "model": 1, "instance": f"1.{chain}"})
+        for chain in "ABCD"
+    ]
+    found = {"observed_competitor_atoms": 3, "probe_atoms_within_2A": 1, "probe_atoms_within_2_5A": 4}
+    broad = {"polymer": True, "conformers": [found]}
+    single = {"polymer": True, "conformers": [found | {"probe_atoms_within_2_5A": 1}]}
+    alternate = {"polymer": True, "conformers": [found | {"probe_atoms_within_2A": 0}]}
+    chemical = dict(broad, polymer=False)
+    survey = {"status": "NO_COMPETING_NEIGHBORHOOD_OBSERVED"}
+    audits = [
+        {"neighborhood_version": NEIGHBORHOOD_VERSION, "target_projection": "MEASURED_NO_OVERLAP",
+         "holo_neighborhood": {"status": "SINGLE_RECEPTOR_SCOPE_OBSERVED"}, "candidate_neighborhood": evidence}
+        for evidence in (survey | {"groups": [broad]},
+                         survey | {"groups": [single], "target_conformers": [{"groups": [single,alternate]}]},
+                         survey | {"groups": [], "target_conformers": [{"groups": []}, {"groups": [broad]}]},
+                         survey | {"groups": [chemical]})
+    ]
+    receipt = tmp_path / "by_site/holo_9AAA_sample/deliveries/9AAB.verified.json"
+    receipt_sha = save(receipt, dict(system_id=SID, pdb="9AAB", verified_utc="2026-01-01T01:00:00+00:00",
+                                     records=records, audits=audits))
+    policy = current_decisions(tmp_path, required=True)
+    row, = current_index(tmp_path, policy)["sites"]
+    assert row["first"]["eligible_instances"] == [records[1]["apo_observation"], records[3]["apo_observation"]]
+    assert [v["reason"] for v in row["withheld"]] == ["MEASURED_POLYMER_OVERLAP_REQUIRES_REVIEW"] * 2
+    for record in (records[0], records[2]):
+        locator = dict(system_id=SID, candidate="9AAB", pair_sha256=receipt_sha, copy=record["apo_observation"])
+        with pytest.raises(ValueError, match="MEASURED_POLYMER_OVERLAP_REQUIRES_REVIEW"):
+            controlled_locator(tmp_path, locator, policy)

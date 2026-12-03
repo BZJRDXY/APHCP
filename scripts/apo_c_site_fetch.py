@@ -179,7 +179,7 @@ class DeliveryGeometryRejected(ValueError):
 
 
 def publish_pair(root, sid, pdb, deliver_pair):
-    from apo_c_use_decisions import UsePolicyError, current_decisions
+    from apo_c_use_decisions import UsePolicyError, resolve_publication
     from apo_c_holo_reference import HoloReferenceFileError
 
     folder = root / 'by_site' / sid.replace(':', '_')
@@ -189,11 +189,15 @@ def publish_pair(root, sid, pdb, deliver_pair):
     if rejected.is_file() and read_json(rejected).get('screen_sha256') == fingerprint:
         return None
     try:
-        current_decisions(root)
+        resolve_publication(root)
         receipt = deliver_pair(root, sid, pdb)
         # A worker can complete after the controlling evidence changes. Raw
         # receipts contain observations; publication must use current eligibility.
-        view = current_decisions(root).receipt(receipt) if receipt is not None else None
+        _, policy = resolve_publication(root)
+        if receipt and ((receipt["system_id"], receipt["pdb"]) != (sid, pdb)
+                        or receipt["screen_sha256"] != fingerprint):
+            raise ValueError("late receipt does not match the submitted observation")
+        view = policy.receipt(receipt) if receipt is not None else None
     except (HoloReferenceFileError, UsePolicyError) as error:
         previous = read_json(technical) if technical.is_file() else {}
         details = error.as_receipt() if isinstance(error, UsePolicyError) else {
@@ -235,11 +239,16 @@ def readback_one(root, sid, pdb):
 
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None,
                     *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False,
-                    release_retry_slot=False, deferred_sites=None):
-    from apo_c_use_decisions import current_decisions, verified_view
+                    release_retry_slot=False, deferred_sites=None, complete=False, network_revision_limit=None):
+    from apo_c_use_decisions import resolve_publication
 
-    screen, deliver_pair = validate_online_bundle()
-    current_decisions(root)
+    if complete and async_delivery:
+        raise ValueError("complete-site publication requires the synchronous worker")
+    if complete:
+        from apo_c_complete_site import complete_screen_job as screen, online_complete_receipt as deliver_pair
+    else:
+        screen, deliver_pair = validate_online_bundle()
+    resolve_publication(root)
     clock, start = time.monotonic(), now()
     start_epoch = datetime.fromisoformat(started_utc or start).timestamp()
     stop = pause or (lambda: False)
@@ -253,50 +262,69 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     sites = {pdb: {job[1] for job in rows} for pdb, rows in relations.items()}
     archive = Archive(root / 'fetch_slots', fetch_workers + 1, 1)
     wanted = {}
+    network_started = {p.parent.parent.name.split("-v")[0] for p in root.glob("pinned_fetch/*/attempt-*/started.json")}
     cache_pending, ready = deque(), deque()
     local_work = defaultdict(int)
     resolved, first, delivered = {}, {}, {}
 
-    def remember(sid, pdb, stamp):
-        if not verified_view(root, sid, pdb)['records']:
-            return
-        event = dict(system_id=sid, pdb=pdb, pair_verified_utc=stamp,
-                     observed_this_invocation_s=round(time.monotonic()-clock, 4),
-                     seconds_since_run_start=round(datetime.fromisoformat(stamp).timestamp()-start_epoch, 4))
-        delivered[sid, pdb] = event
-        if sid not in first or (stamp, pdb) < (first[sid]['pair_verified_utc'], first[sid]['pdb']):
-            first[sid] = event
+    observations = {}
+    active_policy = None
 
-    def refresh_first():
-        current = current_decisions(root)
-        removed = False
-        for sid, pdb in list(delivered):
-            if sid not in current.rules:
+    def remember(sid, pdb, stamp):
+        path = root / "by_site" / sid.replace(":", "_") / "deliveries" / (pdb + ".verified.json")
+        observations[sid, pdb] = path, stamp
+        refresh_first(force=True, only=(sid, pdb))
+
+    def refresh_first(force=False, only=None):
+        nonlocal active_policy
+        current_root, policy = resolve_publication(root)
+        selected = current_root, policy.binding
+        if not force and selected == active_policy:
+            return
+        rebuild = selected != active_policy or only is None
+        if rebuild:
+            items = observations.items()
+            delivered.clear()
+        else:
+            items = [(only, observations[only])]
+            delivered.pop(only, None)
+        active_policy = selected
+        for (sid, pdb), (path, stamp) in items:
+            if path.with_name(pdb + ".technical.json").is_file():
                 continue
-            receipt = root / 'by_site' / sid.replace(':', '_') / 'deliveries' / (pdb + '.verified.json')
-            if not current.receipt(read_json(receipt))['records']:
-                del delivered[sid, pdb]
-                removed = True
-        if removed:
-            first.clear()
-            for event in sorted(delivered.values(), key=lambda row: (row['pair_verified_utc'], row['pdb'])):
-                first.setdefault(event['system_id'], event)
+            raw = read_json(path)
+            if (raw["system_id"],raw["pdb"]) != (sid,pdb):
+                raise ValueError("scheduler receipt does not match the frozen relation")
+            if policy.receipt(raw)["records"]:
+                delivered[sid,pdb] = dict(system_id=sid, pdb=pdb, pair_verified_utc=stamp,
+                    observed_this_invocation_s=round(time.monotonic()-clock, 4),
+                    seconds_since_run_start=round(datetime.fromisoformat(stamp).timestamp()-start_epoch, 4))
+        if not rebuild and only in delivered:
+            event=delivered[only]
+            sid,pdb=only
+            old=first.get(sid)
+            if old is None or (event["pair_verified_utc"],pdb)<(old["pair_verified_utc"],old["pdb"]):
+                first[sid]=event
+            return
+        first.clear()
+        for event in sorted(delivered.values(), key=lambda row: (row["pair_verified_utc"], row["pdb"])):
+            first.setdefault(event["system_id"],event)
 
     for f in root.glob('by_site/*/deliveries/*.verified.json'):
         receipt = read_json(f)
         sid, pdb = receipt['system_id'], receipt['pdb']
         if sid in sites.get(pdb, ()):
-            pattern = f'by_site/{sid.replace(":", "_")}/screen/{pdb}/screen.json'
-            screen_path = root / pattern
+            screen_path = root / 'by_site' / sid.replace(':', '_') / 'screen' / pdb / 'screen.json'
             if screen_path.is_file() and sha(screen_path) == receipt['screen_sha256']:
-                remember(sid, pdb, receipt['verified_utc'])
+                observations[sid,pdb] = f,receipt["verified_utc"]
+    refresh_first(force=True)
 
     for pdb, rows in list(relations.items()):
         pin, row = rows[0][4:6]
         metadata = row['rcsb_accession_info']
         if row.get('rcsb_id', pdb) != pdb or pin['pdb'] != pdb or pin['revision'] != f"{metadata['major_revision']}.{metadata['minor_revision']}":
             raise ValueError(f'metadata revision disagrees with frozen source: {pdb}')
-        if outside_xray_scope(row):
+        if outside_xray_scope(row) and not (complete and row.get("complete_method_scope")=="REVIEWED_ELECTRON_MICROSCOPY"):
             resolved[pdb] = dict(pin, source=None, origin='method_outside_scope', receipt=None)
             ready.extend(((*job[:4], resolved[pdb], *job[5:]), 'scope') for job in rows)
         else:
@@ -417,6 +445,13 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                         break
                     cold.pop(pdb)
                     deadlines.pop(pdb, None)
+                    if (network_revision_limit is not None and pdb not in network_started
+                            and len(network_started) >= network_revision_limit):
+                        result = dict(relations[pdb][0][4], source=None, origin="network_revision_budget_exhausted")
+                        resolved[pdb] = result
+                        ready.extend(((*job[:4],result,*job[5:]),"budget") for job in relations[pdb])
+                        continue
+                    network_started.add(pdb)
                     age = time.monotonic() - queued_at[pdb]
                     extra = sites[pdb] <= first.keys()
                     if extra:
@@ -444,7 +479,14 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             for future in done:
                 kind, pdb, source_kind = pending.pop(future)
                 running[kind] -= 1
-                value = future.result()
+                try:
+                    value = future.result()
+                except (OSError, ValueError, RuntimeError) as error:
+                    if not complete or kind not in ("cache", "network"):
+                        raise
+                    source = dict(relations[pdb][0][4], source=None, origin="source_validation_failed",
+                                  source_error=str(error))
+                    value = source
                 if kind == 'delivery':
                     sid, origin = source_kind
                     if value is not None:
@@ -488,7 +530,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     technical = [read_json(p) for p in sorted(root.glob('by_site/*/deliveries/*.technical.json'))]
     for gap in technical:
         delivered.pop((gap['system_id'], gap['pdb']), None)
-    refresh_first()
+    refresh_first(force=True)
     first.clear()
     for event in sorted(delivered.values(), key=lambda event: (event['pair_verified_utc'], event['pdb'])):
         first.setdefault(event['system_id'], event)

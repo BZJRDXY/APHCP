@@ -454,17 +454,21 @@ def inspect_candidate(run, case, prepared, pdb, origins, config, original=None):
             run, case['pdb'], pdb, rows, {'sifts_common_uniprot': accessions},
             block, structure, sequence, site, db, fixed_source=source, fixed_origin=source_origin,
             max_assembly_instances=config['max_assembly_instances'],
-            sequence_span_overrides=config.get('sequence_span_overrides'))
+            sequence_span_overrides=config.get('sequence_span_overrides'),
+            review_native_ends=config.get('review_native_ends', False))
         if 'candidate_source' in result:
             result['candidate_source'].update(required_revision=wanted, receipt=source_receipt)
-    if any(not e.get('common_uniprot') for e in result.get('entities', [])):
+    needs_sifts = [e for e in result.get('entities', [])
+                   if not e.get('common_uniprot')
+                   and str(e['entity_id']) not in config.get('verify_fixed_identity_entities', ())]
+    if needs_sifts:
         try:
             mappings, info = apo_c_pilot.uniprot_mappings(run, pdb)
             result['candidate_sifts_request'] = info
             for entity in result.get('entities', []):
                 if entity.get('common_uniprot'):
                     entity['identity_basis'] = 'fixed mmCIF entity references'
-                    continue
+            for entity in needs_sifts:
                 labels = {o['label_asym'] for o in entity.get('assembly_observations', []) if o.get('label_asym')}
                 matches = {acc: [m for m in detail.get('mappings', [])
                                  if m.get('struct_asym_id') in labels and
@@ -547,10 +551,20 @@ def source_hints(origins):
             for name, route in origins.items() for row in route['source_rows']}
 
 
-def materialize_candidate(evidence, pdb, directory, limit):
+def coordinate_readback_candidate(observation, include_routed):
+    if observation['decision']['delivery_eligible']:
+        return True
+    if not include_routed:
+        return False
+    from apo_c_copy_route import ROUTE
+    from apo_c_component_routes import COFACTOR, MIXED, NONMETAL
+    return observation.get('readback_route') in {ROUTE, COFACTOR, MIXED, NONMETAL}
+
+
+def materialize_candidate(evidence, pdb, directory, limit, *, include_routed=False):
     observations = [o for e in evidence.get('entities', []) for o in e.get('assembly_observations', [])
                     if o.get('status') == 'ACTUAL_CONTACTS_MEASURED']
-    accepted = {o['assembly'] for o in observations if o['decision']['delivery_eligible']}
+    accepted = {o['assembly'] for o in observations if coordinate_readback_candidate(o, include_routed)}
     measured = {o['assembly'] for o in observations}
     selected = sorted(accepted) + sorted(measured - accepted)[:max(0, limit - len(accepted))]
     assets = []
@@ -591,17 +605,18 @@ def other_copy_site_notes(pdb, selected, observations):
     return notes
 
 
-def deliver_observations(case, holo, prepared, candidates, directory, *, holo_reference=None):
+def deliver_observations(case, holo, prepared, candidates, directory, *, holo_reference=None, include_routed=False):
     deliveries = []
     holo_asset = None
     for row in candidates:
         evidence = read_json(Path(row['evidence_path']))
         scientific = evidence['scientific_decision']
-        if not scientific.get('delivery_eligible'):
+        if not scientific.get('delivery_eligible') and not (
+                include_routed and scientific.get('coordinate_readback_eligible')):
             continue
         assemblies = {a['assembly']: a for a in evidence['materialized_assemblies']}
         accepted = [(obs, entity['assembly_observations']) for entity in evidence['entities']
-                    for obs in entity['assembly_observations'] if obs['decision']['delivery_eligible']]
+                    for obs in entity['assembly_observations'] if coordinate_readback_candidate(obs, include_routed)]
         if holo_reference is None and holo_asset is None:
             path = directory / 'holo_full_assembly.cif'
             attempt = 1

@@ -161,12 +161,13 @@ def deposited_metadata(block):
             'crystal_growth_details': value('_exptl_crystal_grow.pdbx_details')}
 
 
-def component_contacts(instances, selected, site_atoms, projection_points):
+def component_contacts(instances, selected, site_atoms, projection_points, *, local_projection_points=None):
     if not site_atoms:
         return {'status': 'NO_MAPPED_OBSERVED_SITE_ATOMS', 'nonwater': [], 'nearby_waters': []}
     coords = np.array([x['xyz'] for x in site_atoms])
     tree = cKDTree(coords)
     target_tree = cKDTree(projection_points) if projection_points is not None else None
+    local_tree = cKDTree(local_projection_points) if local_projection_points is not None else None
     nonwater, water = [], []
     for instance, (operator, label, residues) in instances.items():
         if instance in selected:
@@ -184,6 +185,7 @@ def component_contacts(instances, selected, site_atoms, projection_points):
                     else 'single_atom' if len(atoms) == 1 else 'nonpolymer')
             row = {'instance': instance, 'label_asym': label, 'author_chain': author,
                    'author_seq': str(residue.seqid), 'component': residue.name, 'kind': kind,
+                   'contains_observed_metal': any(gemmi.Element(a['element']).is_metal for a in atoms),
                    'min_distance_to_mapped_site_atoms_A': round(minimum, 4),
                    'atoms_within_4A_of_mapped_site': int(np.sum(distances <= 4.0)),
                    'closest_component_atom': atoms[idx],
@@ -192,6 +194,8 @@ def component_contacts(instances, selected, site_atoms, projection_points):
             if target_tree is not None:
                 td = target_tree.query(query)[0]
                 row['min_distance_to_globally_projected_observed_holo_target_A'] = round(float(np.min(td)), 4)
+            if local_tree is not None:
+                row['min_distance_to_locally_projected_observed_holo_target_A'] = round(float(min(local_tree.query(query)[0])),4)
             if kind == 'water':
                 if minimum <= 4.0:
                     water.append(row)

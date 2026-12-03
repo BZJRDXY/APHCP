@@ -48,7 +48,8 @@ def atom_map(rows, operator):
     return result
 
 
-def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand):
+def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand, *,
+                        candidate_model_num=None, sequence_mappings=None, local_probe=False):
     holo_points, candidate_points, pocket_holo, pocket_candidate = [], [], [], []
     site_rows, site_atoms, keyed_site = [], [], {}
     ligand_tree = cKDTree(ligand)
@@ -56,8 +57,10 @@ def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand):
         hop, hlabel, hrows = hi[hkey]
         cop, clabel, crows = ci[ckey]
         hres, cres = residue_index(hrows), residue_index(crows)
-        unobserved = unobserved_records(candidate_block, '_pdbx_unobs_or_zero_occ_residues.', clabel, cs[0].num)
-        mapping, seq = sequence_map(get_sequence(hs, hrows), get_sequence(cs, crows))
+        selected_model = cs[0].num if candidate_model_num is None else candidate_model_num
+        unobserved = unobserved_records(candidate_block, '_pdbx_unobs_or_zero_occ_residues.', clabel, selected_model)
+        mapping = (sequence_map(get_sequence(hs, hrows), get_sequence(cs, crows))[0]
+                   if sequence_mappings is None else sequence_mappings[hkey, ckey])
         for hn, cn in mapping.items():
             if hn not in hres or cn not in cres:
                 continue
@@ -97,14 +100,22 @@ def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand):
             site_rows.append(row)
     if len(holo_points) < 3 or len(pocket_holo) < 3:
         raise ValueError('insufficient chain or site CA atoms')
+    if candidate_model_num is not None and any(
+        np.linalg.matrix_rank(np.asarray(points) - np.mean(points, axis=0)) < 2
+        for points in (holo_points, candidate_points, pocket_holo, pocket_candidate)
+    ):
+        raise ValueError('insufficient non-collinear anchors for the joint chain or site fit')
     R, t, rmsd = align_coordinates(np.array(holo_points), np.array(candidate_points))
-    _, _, local_rmsd = align_coordinates(np.array(pocket_holo), np.array(pocket_candidate))
+    local_R, local_t, local_rmsd = align_coordinates(np.array(pocket_holo), np.array(pocket_candidate))
     projected = ligand @ R + t
-    contacts = component_contacts(ci, {x[1] for x in assignment}, site_atoms, projected)
+    local_projected = ligand @ local_R + local_t if local_probe else None
+    contacts = component_contacts(ci, {x[1] for x in assignment}, site_atoms, projected,
+                                  local_projection_points=local_projected)
     return {'assignment': assignment, 'global_ca_count': len(holo_points), 'global_ca_rmsd_A': rmsd,
             'pocket_ca_count': len(pocket_holo), 'local_pocket_ca_rmsd_A': local_rmsd,
             'site_residues': site_rows, 'actual_components': contacts,
-            '_site_atoms': keyed_site, '_projected_target': projected}
+            '_site_atoms': keyed_site, '_projected_target': projected} | (
+                {'_locally_projected_target': local_projected} if local_probe else {})
 
 
 def symmetry_proof(ci, first, second, result_a, result_b):

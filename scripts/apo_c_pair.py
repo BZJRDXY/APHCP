@@ -168,6 +168,108 @@ def deposited_tag_positions(block, accession, author_chain):
             and str(detail).strip().casefold() in {'expression tag', 'initiating methionine'}}
 
 
+def deposited_native_end_scope(block, accession, author, length):
+    """Read an ungapped deposited native span and explicit exceptions at its ends."""
+    refs = block.get_mmcif_category('_struct_ref.')
+    candidates = {key for key, name, database in zip(
+        refs.get('id', ()), refs.get('pdbx_db_accession', ()), refs.get('db_name', ()))
+        if name == accession and str(database).upper() in {'UNP', 'UNIPROT'}}
+    spans = block.get_mmcif_category('_struct_ref_seq.')
+    fields = ('ref_id', 'pdbx_db_accession', 'pdbx_strand_id', 'seq_align_beg',
+              'seq_align_end', 'db_align_beg', 'db_align_end')
+    matches = [row for row in zip(*(spans.get(field, ()) for field in fields))
+               if row[0] in candidates and row[1] == accession
+               and author in {ch.strip() for ch in str(row[2]).split(',')}]
+    if len(matches) != 1 or not all(str(n).isdecimal() for n in matches[0][3:]):
+        return None
+    ref_id, _, _, *positions = matches[0]
+    for field in ('pdbx_seq_align_beg_ins_code', 'pdbx_seq_align_end_ins_code',
+                  'pdbx_db_align_beg_ins_code', 'pdbx_db_align_end_ins_code'):
+        if any(n not in ('', '.', '?', False, None) for n in spans.get(field, ())):
+            return None
+    first, last, ref_first, ref_last = map(int, positions)
+    if not (1 <= first <= last <= length and 1 <= ref_first <= ref_last
+            and last - first == ref_last - ref_first):
+        return None
+    tags = deposited_tag_positions(block, accession, author)
+    if tags != set(range(1, first)) | set(range(last + 1, length + 1)):
+        return None
+    variants = block.get_mmcif_category('_struct_ref_seq_dif.')
+    fields = ('pdbx_seq_db_accession_code', 'pdbx_pdb_strand_id', 'seq_num',
+              'pdbx_seq_db_seq_num', 'mon_id', 'db_mon_id', 'details')
+    terminal_conflicts = {}
+    for acc, ch, label, canonical, mon, native, reason in zip(*(variants.get(k, ()) for k in fields)):
+        if (acc == accession and ch == author and str(label).isdecimal()
+                and str(canonical).isdecimal() and int(label) in {first, last}
+                and int(canonical) == ref_first + int(label) - first
+                and str(reason).strip().casefold() == 'conflict'
+                and oneletter(str(mon)) != 'X' and oneletter(str(native)) != 'X'):
+            q = str(int(label))
+            evidence = [oneletter(str(mon)), oneletter(str(native))]
+            if terminal_conflicts.setdefault(q, evidence) != evidence:
+                return None
+    isoforms = dict(zip(refs.get('id', ()), refs.get('pdbx_db_isoform', ())))
+    namespace = isoforms.get(ref_id)
+    if namespace in (None, False, '', '.', '?'):
+        namespace = accession
+    if namespace != accession and not str(namespace).startswith(accession + '-'):
+        return None
+    return {'numbering': namespace, 'native': [first, last], 'reference': [ref_first, ref_last],
+            'expression_tags': sorted(tags), 'terminal_conflicts': terminal_conflicts}
+
+
+def reconcile_native_ends(query, target, mapping, alignment, site, holo_end, candidate_end):
+    """Keep supported pocket positions and align only the documented natural spans."""
+    if not holo_end or not candidate_end or not site or not set(site) <= mapping.keys():
+        return None
+    q_first, q_last = holo_end['native']
+    c_first, c_last = candidate_end['native']
+    offsets = {mapping[n] - n for n in site}
+    if len(offsets) != 1:
+        return None
+    delta, = offsets
+    if (holo_end['numbering'] == candidate_end['numbering']
+            and delta != c_first - q_first + holo_end['reference'][0] - candidate_end['reference'][0]):
+        return None
+    first, last = max(q_first, c_first - delta), min(q_last, c_last - delta)
+    if first > last or not all(first <= p <= last for p in site):
+        return None
+    changed = []
+    for q in range(first, last + 1):
+        c = q + delta
+        original, candidate = query[q - 1], target[c - 1]
+        if 'X' in (original, candidate):
+            return None
+        if original == candidate:
+            continue
+        if (q in site or q not in {first, last} or (
+                holo_end['terminal_conflicts'].get(str(q)) != [original, candidate]
+                and candidate_end['terminal_conflicts'].get(str(c)) != [candidate, original])):
+            return None
+        changed.append({'holo_label_seq': q, 'candidate_label_seq': c, 'holo': original, 'candidate': candidate})
+    positions = {r['holo_label_seq'] for r in changed}
+    core = ''.join(query[q-1] for q in range(first, last+1) if q not in positions)
+    if (holo_end['numbering'] != candidate_end['numbering']
+            and 10 * len(core) < 9 * min(q_last - q_first + 1, c_last - c_first + 1)):
+        return None
+    if (not core or ''.join(query[q_first-1:q_last]).count(core) != 1
+            or ''.join(target[c_first-1:c_last]).count(core) != 1):
+        return None
+    pairs, result = exact_aligned_span(
+        query, target, alignment, first, first + delta, last - first + 1,
+        'DEPOSITED_NATIVE_END_RECONCILIATION', len(core))
+    if pairs == mapping and not changed:
+        return None
+    count = len(pairs)
+    result.update(mismatches=changed, identity_on_aligned_positions=(count-len(changed))/count,
+                  native_ranges={'holo': holo_end['native'], 'candidate': candidate_end['native'],
+                                 'shared_holo': [first,last], 'shared_candidate': [first+delta,last+delta]},
+                  expression_tag_positions={'holo': holo_end['expression_tags'], 'candidate': candidate_end['expression_tags']},
+                  native_end_evidence={'holo': holo_end, 'candidate': candidate_end, 'offset': delta},
+                  terminal_substitutions=changed)
+    return pairs, result
+
+
 def exact_aligned_span(query, target, alignment, holo_start, candidate_start, count, basis, anchor_count):
     holo_end, candidate_end = holo_start + count - 1, candidate_start + count - 1
     corrected = dict(zip(range(holo_start, holo_end + 1), range(candidate_start, candidate_end + 1)))

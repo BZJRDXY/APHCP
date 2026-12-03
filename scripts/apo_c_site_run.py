@@ -94,9 +94,22 @@ def initialize(root, samples, meta, sources, prefilter):
                               ('apo_c_site_run', 'apo_c_discovery_routes', 'apo_c_coordinate_screen', 'apo_c_science', 'apo_c_pair',
                                'apo_c_pilot', 'apo_c_union_triage', 'apo_c_autopilot', 'apo_c_triplet_regression', 'apo_c_site_fetch', 'apo_c_site_sources', 'holo_archive_runtime',
                                'verify_apo_c_coordinate_screen', 'verify_apo_c_autopilot', 'apo_c_use_decisions',
+                                'apo_c_site_guard', 'apo_c_copy_route', 'apo_c_component_routes',
                                'apo_c_holo_reference', 'holo_v1_export', 'holo_source_mapping')}}
+    if mode := read_json(root / "run.json").get("component_route"):
+        frozen["component_route"] = mode
+    if read_json(root / "run.json").get("route_complete_nearby_copies", False):
+        frozen["route_complete_nearby_copies"] = True
     if review_sha := read_json(root / 'run.json').get('holo_role_review_sha256'):
         frozen['holo_role_review_sha256'] = review_sha
+    if read_json(root / 'run.json').get('review_peripheral_context'):
+        frozen['review_peripheral_context'] = True
+    if read_json(root / 'run.json').get('review_native_ends'):
+        frozen['review_native_ends'] = True
+    if read_json(root / 'run.json').get('review_deep_overlap'):
+        frozen['review_deep_overlap'] = True
+    if read_json(root / 'run.json').get('review_site_variants'):
+        frozen['review_site_variants'] = True
     if read_json(root / 'run.json').get('review_peripheral_nonpolymer'):
         frozen['review_peripheral_nonpolymer'] = True
     if use_decisions := read_json(root / 'run.json').get('use_decisions'):

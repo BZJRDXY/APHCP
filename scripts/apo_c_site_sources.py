@@ -108,3 +108,73 @@ def from_history(pin, receipts):
         except (KeyError, TypeError, ValueError, RuntimeError, OSError) as error:
             rejected.append({'receipt': str(receipt), 'error': str(error)})
     return None, rejected
+
+def verified_fixed_source_receipts(receipts, data_root):
+    """Check sealed catalog locators before trusting their immutable raw paths."""
+    accepted, rejected = [], []
+    runs = (data_root / "runs").resolve()
+    for path in receipts:
+        try:
+            proof = path.resolve(strict=True)
+            origin = proof.parents[1]
+            if origin.parent != runs or not origin.name.startswith(("holo-m2-", "holo-m3-")):
+                raise ValueError("proof outside fixed Holo Run storage")
+            row = read_json(proof)
+            raw = (origin / row["relative_path"]).resolve(strict=True)
+            if raw.parent != origin / "raw" or not raw.name.endswith(".cif.gz"):
+                raise ValueError("source outside its fixed raw directory")
+            if row.get("status") != "PASS" or row.get("gzip_crc") != "PASS":
+                raise ValueError("fixed source proof or Gzip verification failed")
+            accepted.append(proof)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            rejected.append({"receipt": str(path), "error": str(error)})
+    return accepted, rejected
+
+
+def resolve_local_sources(root, sources, metadata, catalog, *, workers=4, cache_runs=None, before=None):
+    """Use the pinned source, the sealed registry, or explicit trusted cache receipts."""
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic
+    from apo_c_site_run import outside_xray_scope
+
+    start = monotonic()
+    wanted = {}
+    for pdb, pin in sources.items():
+        row = metadata[pdb]
+        info = row["rcsb_accession_info"]
+        if (row.get("rcsb_id", pdb) != pdb or pin["pdb"] != pdb
+                or pin["revision"] != f'{info["major_revision"]}.{info["minor_revision"]}'):
+            raise ValueError(f"metadata revision disagrees with frozen source: {pdb}")
+        if not outside_xray_scope(row) and not pin.get("source"):
+            wanted[pdb] = pin["revision"]
+    catalog = Path(catalog).resolve(strict=True)
+    data_root = catalog.parents[3]
+    sealed = sealed_source_receipts(catalog, wanted, before)
+    historic = history_index(cache_runs, wanted, root, before, allowed_holo=set()) if cache_runs else {}
+
+    def resolve(pdb):
+        pin = sources[pdb]
+        if outside_xray_scope(metadata[pdb]):
+            return pdb, pin, {"status": "METHOD_OUTSIDE_SCOPE"}
+        if original := pin.get("source"):
+            check_original(pin, original)
+            return pdb, pin, {"status": "FROZEN_PIN_VERIFIED"}
+        locators, rejected = verified_fixed_source_receipts(sealed.get(pdb, ()), data_root)
+        match, bad = from_history(pin, locators)
+        rejected.extend(bad)
+        status = "SEALED_FIXED_SOURCE_MATCH"
+        if match is None and pdb in historic:
+            match, bad = from_history(pin, historic[pdb])
+            rejected.extend(bad)
+            status = "APPROVED_HISTORICAL_SOURCE_MATCH"
+        detail = {"status": status if match else "PINNED_ORIGINAL_UNAVAILABLE",
+                  "required_revision": pin["revision"], "rejected_receipts": rejected}
+        if match:
+            detail.update(receipt=match["receipt"], receipt_sha256=match["receipt_sha256"],
+                          source_sha256=match["source"][1])
+        return pdb, match or pin, detail
+
+    with ThreadPoolExecutor(max_workers=min(4, workers)) as pool:
+        rows = list(pool.map(resolve, sources))
+    return ({pdb: pin for pdb, pin, _ in rows}, {pdb: detail for pdb, _, detail in rows},
+            monotonic() - start)

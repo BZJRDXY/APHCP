@@ -8,6 +8,25 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from apo_c_pilot import sha
+from apo_c_copy_route import ROUTE
+from apo_c_component_routes import COFACTOR, MIXED, NONMETAL
+from apo_c_site_guard import FACT_VERSION, NEIGHBORHOOD_VERSION, matching_site_fact
+
+
+def has_measured_polymer_overlap(neighborhood):
+    """Flag a close protein image spanning several target atoms in one conformer."""
+    conformers = neighborhood.get("target_conformers", [])
+    groups = [entry["groups"] for entry in conformers if isinstance(entry, dict)]
+    return any(
+        conformer["observed_competitor_atoms"] >= 2
+        and conformer["probe_atoms_within_2A"] >= 1
+        and conformer["probe_atoms_within_2_5A"] >= 3
+        for group_set in groups or [neighborhood.get("groups", [])]
+        for group in group_set if group["polymer"]
+        for conformer in group["conformers"]
+    )
+
 
 class UsePolicyError(RuntimeError):
     """A registered decision artifact is temporarily unavailable or does not match."""
@@ -40,8 +59,11 @@ def holo_key(identity):
 
 
 def apo_key(pdb, original, observation):
-    return {"pdb": pdb, "revision": original["revision"], "sha256": original["sha256"],
-            **{k: observation[k] for k in ("assembly", "model", "instance")}}
+    key = {"pdb": pdb, "revision": original["revision"], "sha256": original["sha256"],
+           **{k: observation[k] for k in ("assembly", "model", "instance")}}
+    if "required_chain_assignment" in observation:
+        key["required_chain_assignment"] = observation["required_chain_assignment"]
+    return key
 
 
 class UseDecisions:
@@ -49,18 +71,39 @@ class UseDecisions:
         self.binding = binding
         self.version = None
         self.rules = {}
+        self.facts = ()
+        self.experiment_conflicts = ()
+        self.neighborhood_required = False
         if document is None:
             return
         if document["schema_version"] != 1 or not document["version"]:
             raise ValueError("invalid Apo use decisions version")
         self.version = document["version"]
+        guards = document.get("site_guards", {})
+        if guards.get("neighborhood") not in (None, NEIGHBORHOOD_VERSION):
+            raise ValueError("unknown neighborhood evidence version")
+        if guards.get("facts_version") not in (None, FACT_VERSION):
+            raise ValueError("unknown candidate fact version")
+        self.neighborhood_required = guards.get("neighborhood") == NEIGHBORHOOD_VERSION
+        if guards.get("facts_version") == FACT_VERSION:
+            self.facts = tuple(guards["occupied_facts"])
+            self.experiment_conflicts = tuple(guards.get("experiment_conflicts", ()))
+            for fact in (*self.facts, *self.experiment_conflicts):
+                required_identity = {"pdb", "revision", "sha256", "assembly", "model", "instance"}
+                footprint = {tuple(row) for row in fact["footprint"]}
+                anchors = {tuple(row) for row in fact["anchors"]}
+                if (set(fact["apo"]) != required_identity or not fact["id"] or not fact["evidence"]
+                        or not anchors or not anchors <= footprint):
+                    raise ValueError("invalid fixed candidate fact")
         now = datetime.now(timezone.utc)
         for rule in document["decisions"]:
             if datetime.fromisoformat(rule["effective_utc"]) > now:
                 continue
+            status = rule["status"]
             if (rule["use"] != "EMPTY_SITE_APO" or not rule["reason"]
-                    or rule["status"] not in {"EXCLUDED", "HOLD_COMPLETE_INTERFACE"}
-                    or (rule["status"] == "EXCLUDED" and not rule.get("apo"))):
+                    or status not in {"EXCLUDED", "HOLD_COMPLETE_INTERFACE", "HOLD_INDEPENDENT_REVIEW"}
+                    or (status in {"EXCLUDED", "HOLD_INDEPENDENT_REVIEW"} and not rule.get("apo"))
+                    or (status == "HOLD_INDEPENDENT_REVIEW" and not rule.get("evidence"))):
                 raise ValueError("invalid Apo use decision")
             self.rules.setdefault(rule["system_id"], []).append(rule)
 
@@ -69,8 +112,8 @@ class UseDecisions:
         for rule in self.rules.get(sid, ()):
             if rule["holo"] == holo_key(identity) and ("apo" not in rule or rule["apo"] == candidate):
                 matching.append(rule)
-        # An exact exclusion wins over a site-wide hold. Preserve local observations either way.
-        match = next((r for r in matching if r["status"] == "EXCLUDED"), matching[0] if matching else None)
+        priority = {"EXCLUDED": 0, "HOLD_INDEPENDENT_REVIEW": 1, "HOLD_COMPLETE_INTERFACE": 2}
+        match = min(matching, key=lambda rule: priority[rule["status"]], default=None)
         return {
             "status": match["status"] if match else "ELIGIBLE",
             "reason": match["reason"] if match else None,
@@ -88,6 +131,82 @@ class UseDecisions:
     def record(self, record, audit):
         candidate = apo_key(record["candidate"], record["apo_original"], record["apo_observation"])
         decision = self.decide(record["system_id"], record["holo_identity"], candidate)
+        required = candidate.get("required_chain_assignment")
+        readback = audit.get("complete_site_readback", {})
+        if required or record.get("scope") == "complete_target_and_required_copies_v1" or readback:
+            members = record["holo_identity"]["target_residue_instances"]
+            chains = {r[0] for r in record["holo_identity"]["binding_instances"]}
+            pairs = {a:b for a,b in required or ()}
+            target = {(r[0],r[1],r[4],str(r[5]),r[6]) for r in members}
+            observed = {(r["instance"],r["label_asym"],r["author_chain"],str(r["author_seq"]),r["component"])
+                        for r in record.get("holo_target_members",())}
+            mapping = record["mapped_site"]
+            complete = (bool(required) and set(pairs) == chains and len(pairs) == len(required)
+                        and len(set(pairs.values())) == len(pairs) and observed == target
+                        and {row.get("holo_instance") for row in mapping} == chains
+                        and all(pairs.get(row["holo_instance"]) == row.get("candidate_instance") for row in mapping)
+                        and readback.get("required_chain_count") == len(chains)
+                        and readback.get("target_member_count") == len(members)
+                        and readback.get("same_map") and readback.get("full_target")
+                        and record.get("complete_target_scope",{}).get("complete"))
+            if not complete and decision["status"] == "ELIGIBLE":
+                decision = dict(decision, status="HOLD_COMPLETE_INTERFACE", reason="COMPLETE_SITE_READBACK_INCOMPLETE")
+        fixed_checks = [candidate]
+        if required:
+            fixed_checks.extend({k:v for k,v in candidate.items() if k!="required_chain_assignment"} | {"instance":copy}
+                                for copy in pairs.values())
+        if decision["status"] == "ELIGIBLE" and (self.facts or self.experiment_conflicts):
+            mapping = record["mapped_site"]
+            if required:
+                mapping = [x | {"author_chain":x["candidate_author_chain"],"author_seq":x["candidate_author_seq"],
+                            "component":x["candidate_component"],"observed_positive_heavy_atoms":1,
+                            "same_residue_component":x["holo_component"]==x["candidate_component"]} for x in mapping]
+            if fact := next((f for key in fixed_checks if (f:=matching_site_fact(self.facts,key,mapping))),None):
+                decision = dict(decision, status="EXCLUDED", reason="EXPERIMENTAL_OCCUPIED_SITE_FACT",
+                                candidate_site_fact=fact)
+            elif fact := next((f for key in fixed_checks if (f:=matching_site_fact(self.experiment_conflicts,key,mapping))),None):
+                decision = dict(decision, status="HOLD_EXPERIMENT_CONFLICT", reason="EXPERIMENT_STATE_CONFLICT",
+                                candidate_site_fact=fact)
+        routed = record.get("readback_route")
+        cofactor_unresolved = routed == COFACTOR and (
+            not self.neighborhood_required or not audit.get("retained_cofactor"))
+        measured = self.neighborhood_required and audit.get("neighborhood_version") == NEIGHBORHOOD_VERSION
+        candidate_neighborhood = audit.get("candidate_neighborhood", {})
+        candidate_scope = candidate_neighborhood.get("status")
+        holo_scope = audit.get("holo_neighborhood", {}).get("status")
+        expected_scope = "ALL_REQUIRED_RECEPTORS_SCOPE_OBSERVED" if required else "SINGLE_RECEPTOR_SCOPE_OBSERVED"
+        if decision["status"] == "ELIGIBLE":
+            if measured and holo_scope == "ADDITIONAL_POLYMER_SCOPE_REVIEW":
+                decision = dict(decision, status="HOLD_COMPLETE_INTERFACE", reason="HOLO_ADDITIONAL_POLYMER_SCOPE")
+            elif measured and candidate_scope == "OBSERVED_COMPETING_NEIGHBORHOOD":
+                decision = dict(decision, status="EXCLUDED", reason="OBSERVED_COMPETING_NEIGHBORHOOD")
+            elif measured and has_measured_polymer_overlap(candidate_neighborhood):
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="MEASURED_POLYMER_OVERLAP_REQUIRES_REVIEW")
+            elif record.get("peripheral_surface_check_required") and (
+                    not measured or not (audit.get("peripheral_surface_readback") or {}).get("separated")):
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="PERIPHERAL_SURFACE_READBACK_UNRESOLVED")
+            elif routed == NONMETAL and (not measured or audit.get("nonmetal_readback",{}).get("status") !=
+                                         "OBSERVED_PERIPHERAL_NONMETAL"):
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="NONMETAL_CONFORMERS_UNRESOLVED")
+            elif cofactor_unresolved:
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="RETAINED_COFACTOR_NOT_ESTABLISHED")
+            elif routed == MIXED and not self.neighborhood_required:
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="MIXED_COMPONENT_EVIDENCE_INCOMPLETE")
+            elif self.neighborhood_required and (
+                    not measured or candidate_scope != "NO_COMPETING_NEIGHBORHOOD_OBSERVED"
+                    or holo_scope != expected_scope):
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="NEIGHBORHOOD_EVIDENCE_INCOMPLETE")
+        if cofactor_unresolved:
+            decision = dict(decision, retained_cofactor_status="NOT_ESTABLISHED")
+        if record.get("readback_route") == ROUTE and decision["status"] == "ELIGIBLE":
+            clearance = audit.get("copy_route_clearance", {}).get("status")
+            if clearance != "OBSERVED_PERIPHERAL_POLYMER":
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="ASSEMBLY_POLYMER_PROXIMITY_UNRESOLVED")
+        if routed == MIXED and decision["status"] == "ELIGIBLE":
+            clearance = audit.get("mixed_component_clearance", {})
+            if (clearance.get("status") != "OBSERVED_PERIPHERAL_POLYMER"
+                    or not clearance.get("observed_component_atoms_complete")):
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="MIXED_COMPONENT_EVIDENCE_INCOMPLETE")
         projection = audit.get("target_projection")
         if projection is None:
             # Frozen receipts before the tri-state field used a null fit even for
@@ -129,6 +248,7 @@ class UseDecisions:
 
 
 def current_decisions(root, path=None, *, expected=None, required=False):
+    """Load the Run's immutable measurement policy; current eligibility follows the curation pointer."""
     config = root / "run.json"
     online = root / "online_policy.json"
     try:
@@ -173,16 +293,87 @@ def current_decisions(root, path=None, *, expected=None, required=False):
         raise UsePolicyError("USE_POLICY_INVALID", receipt, binding) from exc
 
 
-def verified_view(root, sid, pdb):
+def current_consumer(root, decisions=None):
+    """Reopen the registered curation view at consumption time, including retained locators."""
+    root = root.resolve()
+    local = root / "current_consumption.json"
+    local_required = root / ".current-consumption-required"
+    inline = (os.path.lexists(local) or os.path.lexists(local_required)
+              or any(root.glob("current_consumption_v*")))
+    registration = local if inline else root.parent / "current_consumption.json"
+    curation_view = root.name.startswith("current_consumption_v")
+    if not inline and root.name != "actual" and not curation_view:
+        return root, decisions if decisions is not None else current_decisions(root)
+    if not os.path.lexists(registration):
+        if inline or curation_view or any(root.parent.glob("current_consumption_v*")):
+            raise UsePolicyError("CURRENT_CONSUMPTION_MISSING", registration)
+        return root, decisions if decisions is not None else current_decisions(root)
+    try:
+        view = read_json(registration)
+        target = Path(view["current_consumption_root"])
+        if (target.parent != registration.parent or target.resolve(strict=True) != target
+                or not target.name.startswith("current_consumption_v")
+                or not isinstance(view["policy"], dict)):
+            raise ValueError("invalid curation view root")
+        recognized = inline or root == target or root.name == "actual" or root.name in view.get("supersedes", [])
+        if not recognized:
+            raise ValueError("curation root does not recognize the retained view")
+        current = current_decisions(target, expected=view["policy"], required=True)
+        if root != target:
+            stored_sites, current_sites = (p / "discovery_outcomes.json" for p in (root,target))
+            if (stored_sites.resolve(strict=True) != current_sites.resolve(strict=True)
+                    and sha(stored_sites) != sha(current_sites)):
+                raise ValueError("curation view Holo scope differs from execution")
+    except UsePolicyError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise UsePolicyError("CURRENT_CONSUMPTION_UNREADABLE", registration) from exc
+    return target, current
+
+
+def readback_pending(path, raw):
+    technical=path.resolve().with_name(raw["pdb"] + ".technical.json")
+    return technical.is_file() and read_json(technical).get("screen_sha256")==raw.get("screen_sha256")
+
+
+def stored_receipt(root, sid, pdb):
+    """The stored observation may predate the current eligibility decision."""
     path = root / "by_site" / sid.replace(":", "_") / "deliveries" / (pdb + ".verified.json")
-    return current_decisions(root).receipt(read_json(path))
+    raw = read_json(path)
+    if (raw["system_id"], raw["pdb"]) != (sid, pdb):
+        raise ValueError("stored Apo receipt belongs to another observation")
+    return raw
+
+
+def verified_view(root, sid, pdb):
+    target, policy = current_consumer(root)
+    raw=stored_receipt(target,sid,pdb)
+    path=target / "by_site" / sid.replace(":","_") / "deliveries" / (pdb + ".verified.json")
+    if readback_pending(path,raw):
+        raise UsePolicyError("PAIR_READBACK_RETRYABLE",path)
+    return policy.receipt(raw)
+
+
+def resolve_publication(root):
+    """Select current eligibility, with writes still going to the execution root."""
+    return current_consumer(root)
+
+
+
+def live_index(root):
+    target, policy = resolve_publication(root)
+    return current_index(target, policy)
+
 
 
 def current_index(root, decisions):
+    """Rebuild at the explicitly supplied version. Normal use resolves live_index first."""
     sites = {sid: {"system_id": sid, "first": None, "qualified_pairs": 0, "qualified_copies": 0}
              for sid in read_json(root / "discovery_outcomes.json")}
     for path in sorted(root.glob("by_site/*/deliveries/*.verified.json")):
         raw = read_json(path)
+        if readback_pending(path,raw):
+            continue
         receipt = decisions.receipt(raw)
         row = sites[raw["system_id"]]
         for record in receipt["use_observations"]:
@@ -206,12 +397,19 @@ def current_index(root, decisions):
 
 def controlled_record(legacy_receipt, observation, decisions):
     """Resolve a verified copy before opening any derived asset."""
+    if (len(legacy_receipt.parents) >= 4 and legacy_receipt.parent.name == "deliveries"
+            and legacy_receipt.parents[2].name == "by_site"):
+        root = legacy_receipt.parents[3]
+        target, decisions = current_consumer(root, decisions)
+        legacy_receipt = target / legacy_receipt.relative_to(root)
     return _controlled_record(read_json(legacy_receipt), observation, decisions, legacy_receipt)
 
 
 def _controlled_record(raw, observation, decisions, source):
     if decisions.binding is None:
         raise UsePolicyError("USE_POLICY_UNREGISTERED", source)
+    if readback_pending(source,raw):
+        raise UsePolicyError("PAIR_READBACK_RETRYABLE",source)
     receipt = decisions.receipt(raw)
     records = [r for r in receipt["use_observations"] if r["apo_observation"] == observation]
     if len(records) != 1:
@@ -224,6 +422,7 @@ def _controlled_record(raw, observation, decisions, source):
 
 def controlled_locator(root, selection, decisions):
     """Revalidate the retained MFD selection before opening any derived input."""
+    root, decisions = current_consumer(root, decisions)
     parts = selection["system_id"].split(":")
     pdb = selection["candidate"]
     if (len(parts) != 3 or parts[0] != "holo" or not all(p.isalnum() for p in parts)
@@ -243,6 +442,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--decisions", type=Path)
+    parser.add_argument("--historical-index",action="store_true",
+                        help="report frozen research history under the explicitly registered Run policy")
     parser.add_argument("--binding", type=Path, help="Frozen version and SHA-256 for a historical Run")
     lookup = parser.add_mutually_exclusive_group()
     lookup.add_argument("--receipt", type=Path)
@@ -250,6 +451,8 @@ def main():
     lookup.add_argument("--legacy-locator", type=json.loads,
                         help="JSON entry from a retained MultiFlowDock selection")
     args = parser.parse_args()
+    if args.historical_index and (args.legacy_locator is not None or args.receipt is not None):
+        parser.error("historical indexing cannot be used to retrieve a pair")
     try:
         binding = None
         if args.binding is not None:
@@ -265,7 +468,8 @@ def main():
         elif args.receipt is not None:
             result = controlled_record(args.receipt, args.observation, decisions)
         else:
-            result = current_index(args.run, decisions)
+            root, decisions = (args.run,decisions) if args.historical_index else current_consumer(args.run,decisions)
+            result = current_index(root, decisions)
     except UsePolicyError as error:
         parser.exit(2, json.dumps(error.as_receipt()) + "\n")
     print(json.dumps(result, indent=2))

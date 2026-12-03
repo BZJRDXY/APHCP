@@ -32,6 +32,7 @@ class AliasIdentityTest(unittest.TestCase):
             root = Path(temp)
             site = root / 'by_site' / 'holo_1ABC_one'
             (site / 'screen').mkdir(parents=True)
+            write_json(root / 'run.json', {})
             job = (root, 'holo:1ABC:one', '2ABC', ['2ABC_1'],
                    {'source': ['original', 'digest', 1, '1.0'], 'revision': '1.0',
                     'origin': 'cache', 'receipt': 'proof'}, {}, False)

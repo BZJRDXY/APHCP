@@ -19,8 +19,10 @@ from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import groupby
+from apo_c_copy_route import ROUTE, nearby_copy_can_be_measured
+from apo_c_component_routes import route as component_route
 from apo_c_site_run import initialize, query, site_path, writer_lock, outside_xray_scope
-from apo_c_use_decisions import UsePolicyError, current_decisions
+from apo_c_use_decisions import UsePolicyError, current_decisions, resolve_publication
 from holo_archive_runtime import durable_json
 from pathlib import Path
 
@@ -29,7 +31,10 @@ import apo_c_pair as pair
 import apo_c_science as science
 import gemmi
 import numpy as np
-from apo_c_discovery_routes import PAIR_MODE, deposited_site, deposited_copy_proof
+from apo_c_discovery_routes import (
+    DEPOSITED_SITE_MODE, EXACT_SEQUENCE_SITE_MODE, PAIR_MODE, deposited_copy_proof, deposited_site, exact_deposited_pair,
+    fixed_holo_chain_site,
+)
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_triplet_regression import residue_index
 from holo_source_mapping import assembly_instances
@@ -172,12 +177,23 @@ def prepare(root, system_id):
     canonical = route["accession"]
     if canonical != entry["accession"]:
         raise ValueError("frozen and retrieved accessions differ")
+    exact_sequence = route.get("identity_mode") == EXACT_SEQUENCE_SITE_MODE
+    if "fixed_deposited_site" in route or route.get("identity_mode") == DEPOSITED_SITE_MODE:
+        proof = fixed_holo_chain_site(holo,prepared,require_reference=not exact_sequence)
+        if (proof is None or proof != route.get("fixed_deposited_site")
+                or (not exact_sequence and proof["accession"] != canonical)):
+            raise ValueError("frozen deposited-chain proof disagrees with the Holo original")
+        holo["fixed_site_discovery"] = {
+            "site": proof,
+            "recovered_mapping": route.get("identity_mode") in (DEPOSITED_SITE_MODE, EXACT_SEQUENCE_SITE_MODE),
+            "sequence_supplement_entities": route.get("sequence_supplement_entities", []),
+        }
     if route.get("identity_mode") == PAIR_MODE:
         proof = deposited_site(holo, prepared, route["mapping"]["mappings"])
         if proof is None or canonical in prepared[4]:
             raise ValueError("Holo chain and pocket do not support the frozen comparison route")
         holo["identity_reconciliation"] = dict(mode=PAIR_MODE, query_accession=canonical, **proof)
-    elif canonical not in prepared[4]:
+    elif canonical not in prepared[4] and not exact_sequence:
         alias = read_json(root / "identity" / f"{canonical}.json")
         binding = case["identity"]["binding_instances"][0]
         records = alias_mappings(prepared[0], binding[1], route["mapping"]["mappings"])
@@ -336,18 +352,28 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         if not relevant:
             result.update(status="EXCLUDE_DOMAIN", reasons=["TARGET_DOMAIN_ABSENT_FROM_CONSTRUCT"])
     if "status" not in result:
+        config = read_json(root / "run.json")
         cfg = {
             "max_compressed_bytes": 20000000,
             "max_asymmetric_unit_atoms": 200000,
             "max_assembly_instances": max_assembly_instances,
+            "review_native_ends": config.get("review_native_ends", False),
         }
         if proof and proof["sequence_span_overrides"]:
             cfg["sequence_span_overrides"] = proof["sequence_span_overrides"]
         origins = {"RCSB": {"source_rows": [{"entity": x} for x in relevant]}}
         fixed = (source["revision"], tuple(source["source"]), source["origin"], source["receipt"])
+        fixed_discovery = holo.get("fixed_site_discovery", {})
+        fixed_site = fixed_discovery.get("site")
+        fixed_entities = set(relevant) & set(fixed_discovery.get("sequence_supplement_entities", []))
+        if fixed_discovery.get("recovered_mapping"):
+            fixed_entities = set(relevant)
+        if fixed_entities:
+            cfg["verify_fixed_identity_entities"] = {e.split("_", 1)[1] for e in fixed_entities}
         ev = auto.inspect_candidate(root, case, prepared, pdb, origins, cfg, original=fixed)
         mapping_error = ev.get("candidate_sifts_error")
-        if mapping_error and not any(e.get("common_uniprot") for e in ev.get("entities", [])):
+        if mapping_error and not fixed_entities and not any(
+                e.get("common_uniprot") for e in ev.get("entities", [])):
             result.update(status="TECHNICAL", reasons=["CANDIDATE_MAPPING_FETCH_FAILED"],
                           error=ev["candidate_sifts_error"])
             write_json(out / "evidence.json", ev)
@@ -357,33 +383,72 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         route = query(root, system_id)
         strict_site = holo.get("identity_reconciliation", {}).get("mode") == PAIR_MODE
         extras = set(route.get("sequence_supplement_entities", []))
-        if (strict_site or extras) and ev.get("entities"):
+        if (strict_site or extras or fixed_entities) and ev.get("entities"):
             hsite = deposited_site(holo, prepared, route["mapping"]["mappings"])
             block = gemmi.cif.read(source["source"][0]).sole_block()
             for entity in ev["entities"]:
-                if not strict_site and pdb + "_" + str(entity["entity_id"]) not in extras:
+                entity_key = pdb + "_" + str(entity["entity_id"])
+                if not strict_site and entity_key not in extras | fixed_entities:
                     continue
                 for observation in entity.get("assembly_observations", []):
-                    if observation.get("status") == "ACTUAL_CONTACTS_MEASURED":
+                    if observation.get("status") != "ACTUAL_CONTACTS_MEASURED":
+                        continue
+                    if entity_key in fixed_entities:
+                        proof = exact_deposited_pair(fixed_site, block, entity["entity_id"], observation,
+                                                     allow_other_accession=entity_key in extras, run=root)
+                    else:
                         proof = deposited_copy_proof(root, prepared, hsite, block, entity, observation) if hsite else None
-                        observation["deposited_identity_proof"] = proof
-        peripheral = read_json(root / 'run.json').get('review_peripheral_nonpolymer', False)
+                    observation["deposited_identity_proof"] = proof
+        routing = config.get("route_complete_nearby_copies", False)
+        component_mode = config.get("component_route")
+        if component_mode not in (None, "cofactor", "mixed"):
+            raise ValueError("unrecognized ordinary component route")
+        peripheral = config.get("review_peripheral_nonpolymer", False)
+        context_review = config.get("review_peripheral_context", False)
         decision = science.decide_candidate(holo, prepared, ev, coordinate_site=True,
-                                            **({'review_peripheral_nonpolymer': True} if peripheral else {}))
+                                            review_peripheral_nonpolymer=peripheral,
+                                            review_peripheral_context=context_review,
+                                            review_site_variants=config.get("review_site_variants",False))
         ev["scientific_decision"] = decision
         observations = [
             (e, o) for e in ev.get("entities", []) for o in e.get("assembly_observations", [])
         ]
         reasons = Counter(r for _, o in observations for r in set(o["decision"]["reasons"]))
         status = decision["status"]
+        if routing or component_mode:
+            experiment = decision["candidate_experiment"]
+            conflict = experiment["status"] == "CONFLICT" or experiment.get("preparation_conflicts_or_unresolved_additions")
+            for _, observation in observations:
+                if routing and nearby_copy_can_be_measured(observation):
+                    observation["readback_route"] = ROUTE
+                elif component_mode and not conflict:
+                    if proposed := component_route(observation, component_mode):
+                        observation["readback_route"] = proposed
+            if any(o.get("readback_route") for _, o in observations):
+                decision["coordinate_readback_eligible"] = True
+                status = "SUPPORTED_RESEARCH_PAIR"
+            result["copy_initial_screen"] = [
+                dict({k: o.get(k) for k in ("assembly", "model", "instance", "label_asym", "author_chain")},
+                     entity=e.get("entity_id"), initial_status=o["decision"]["status"],
+                     reasons=o["decision"]["reasons"], readback_route=o.get("readback_route"),
+                     direct_delivery_eligible=o["decision"]["delivery_eligible"],
+                     observed=o["decision"].get("site_observation"),
+                     mapped_residues=len(o.get("mapped_site", [])),
+                     missing_positions=o["decision"].get("unknown_holo_positions"),
+                     identity_basis=o["decision"].get("identity_basis"),
+                     construct=o["decision"].get("construct_comparison"),
+                     **({"peripheral_component_diagnostics": o["decision"]["peripheral_component_diagnostics"]}
+                        if "peripheral_component_diagnostics" in o["decision"] else {}))
+                for e, o in observations]
         if status == "SUPPORTED_RESEARCH_PAIR":
             block = gemmi.cif.read(source["source"][0]).sole_block()
             structure = gemmi.make_structure_from_block(block)
             for e, o in observations:
                 dec = o["decision"]
-                if not dec["delivery_eligible"]:
+                routed = o.get("readback_route")
+                if not dec["delivery_eligible"] and not routed:
                     continue
-                if dec["site_observation"]["status"] != "OBSERVED_NO_COMPETING_OCCUPANCY":
+                if not routed and dec["site_observation"]["status"] != "OBSERVED_NO_COMPETING_OCCUPANCY":
                     raise ValueError("inconsistent delivery status")
                 alignment = e["sequence_alignment"]
                 metrics = coordinate_metrics(holo, prepared, structure, o, alignment)
@@ -404,9 +469,11 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
                         R_free=numeric(block, "_refine.ls_R_factor_R_free"),
                         geometry=metrics,
                         method=methods,
+                        **({"readback_route": routed} if routed else {}),
                     )
                 )
-            result["copies"].sort(key=lambda c: (order_key(c), str(c["assembly"]), c["instance"]))
+            result["copies"].sort(key=lambda c: (bool(c.get("readback_route")), order_key(c),
+                                                  str(c["assembly"]), c["instance"]))
             result["rank_components"] = list(order_key(result["copies"][0]))
             result["author_annotation"] = decision["candidate_experiment"]["status"]
         result["observation_counts"] = dict(Counter(o["decision"]["status"] for _, o in observations))
@@ -499,7 +566,9 @@ def screen_locked(job):
 
 
 def rank_sites(root, samples, counts, online=False):
-    decisions = current_decisions(root)
+    decisions = resolve_publication(root)[1] if online else current_decisions(root)
+    cfg = read_json(root / "run.json")
+    routing = cfg.get("route_complete_nearby_copies") or cfg.get("component_route")
     result = {}
     for sample in samples:
         case = sample["case"]
@@ -536,7 +605,9 @@ def rank_sites(root, samples, counts, online=False):
                     record["copies"] = [copy for copy in record["copies"] if tuple(copy[k] for k in key) in eligible]
                     if not record["copies"]:
                         continue
-            record["rank_components"] = list(order_key(record["copies"][0]))
+            best = record["copies"][0]
+            components = order_key(best)
+            record["rank_components"] = ([int(bool(best.get("readback_route")))] if routing else []) + list(components)
             qualified.append(record)
         qualified.sort(key=lambda r: (r["rank_components"], r["pdb"]))
         ranked = []
@@ -556,7 +627,7 @@ def rank_sites(root, samples, counts, online=False):
 def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30,
                cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False,
                release_retry_slot=False, defer_ineligible_holo=False, max_assembly_instances=128,
-               require_use_policy=False):
+               require_use_policy=False, resolve_sealed_originals=False):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
@@ -565,6 +636,34 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     (root / "use_policy.technical.json").unlink(missing_ok=True)
     sources = read_json(root / "sources.json")
     meta = read_json(root / "metadata.json")
+    if resolve_sealed_originals:
+        if online:
+            raise ValueError("sealed-only source resolution does not allow coordinate downloads")
+        from apo_c_site_sources import resolve_local_sources
+
+        configured = read_json(root / "run.json")["catalog"]
+        source_inputs = dict(input_sha256=sha(root / "sources.json"), metadata_sha256=sha(root / "metadata.json"),
+                             catalog=configured, cache_runs=str(cache_runs.resolve()) if cache_runs else None,
+                             cache_before=cache_before)
+        receipt = root / "local_source_resolution.json"
+        resolved = root / "resolved_sources.json"
+        if receipt.is_file():
+            prior = read_json(receipt)
+            if prior["inputs"] != source_inputs or prior["resolved_sha256"] != sha(resolved):
+                raise ValueError("registered local source resolution changed")
+            sources = read_json(resolved)
+            from apo_c_site_sources import check_original
+            for pin in sources.values():
+                if pin.get("source"):
+                    check_original(pin, pin["source"])
+                    if pin.get("receipt_sha256") and sha(Path(pin["receipt"])) != pin["receipt_sha256"]:
+                        raise ValueError(f"source receipt changed for {pin['pdb']}")
+        else:
+            sources, details, elapsed = resolve_local_sources(
+                root, sources, meta, configured, workers=workers, cache_runs=cache_runs, before=cache_before)
+            durable_json(resolved, sources)
+            durable_json(receipt, dict(inputs=source_inputs, resolved_sha256=sha(resolved),
+                                      lookup_seconds=elapsed, candidate_sources=details))
     samples = read_json(root / "sample.json")
     counts = initialize(root, samples, meta, sources, prefilter)
     policy_path = root / "online_policy.json"
@@ -679,7 +778,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--complete-sites", action="store_true",
+                        help="screen registered whole-target and required-chain observations")
+    parser.add_argument("--complete-discovery", action="store_true",
+                        help="search all required receptor chains from registered Holo-only inputs")
     parser.add_argument("--prefilter-domain", action="store_true")
+    parser.add_argument("--resolve-sealed-originals", action="store_true",
+                        help="resolve exact originals from the sealed catalog and explicit approved cache, without downloading")
     parser.add_argument("--fetch-missing", action="store_true", help="fetch missing frozen revisions and deliver ready pairs")
     parser.add_argument("--fetch-workers", type=int, default=2)
     parser.add_argument("--max-fetch-attempts", type=int, default=2, help="total per pinned file across resumes")
@@ -696,6 +801,9 @@ def main():
                         help="expansion budget for a separately scoped supplement run")
     parser.add_argument("--require-use-policy", action="store_true",
                         help="require a version and SHA-256 registered in run.json")
+    parser.add_argument("--complete-candidate-limit", type=int, default=256)
+    parser.add_argument("--complete-network-revisions", type=int, default=128)
+    parser.add_argument("--complete-wall-seconds", type=int, default=14400)
     control = parser.add_mutually_exclusive_group()
     control.add_argument("--pause", action="store_true", help="stop dispatching and finish active work")
     control.add_argument("--status", action="store_true", help="show progress from persisted receipts")
@@ -703,7 +811,24 @@ def main():
     args = parser.parse_args()
     if min(args.workers, args.fetch_workers, args.fetch_deadline, args.max_assembly_instances) <= 0 or args.max_fetch_attempts < 0:
         parser.error("worker counts and deadlines must be positive; attempts may be zero for a cache-only run")
+    if args.resolve_sealed_originals and (args.fetch_missing or args.resume):
+        parser.error("--resolve-sealed-originals is a separate offline, zero-download mode")
     root = args.run.resolve()
+    if args.complete_discovery:
+        from apo_c_complete_site import discover_complete
+        from concurrent.futures import ThreadPoolExecutor
+        ids=read_json(root/"complete_holo_inputs.json")
+        def discover(sid):
+            try:
+                return sid,discover_complete(root,sid)
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                return sid,{"status":"TECHNICAL_QUERY_FAILURE","entities":{},"reason":str(error)}
+        with writer_lock(root/".site-writer.lock"), ThreadPoolExecutor(max_workers=min(4,args.workers)) as pool:
+            output=root/"complete_discovery.json"
+            if output.exists():
+                raise ValueError("complete-site discovery already frozen")
+            durable_json(output,dict(pool.map(discover,ids)))
+        return
     policy_path = root / "online_policy.json"
     status_path = root / "online_status.json"
     pause_path = root / "pause.request.json"
@@ -737,8 +862,30 @@ def main():
                               delivery_pending=sum(1 for _ in root.glob('by_site/*/deliveries/*.technical.json')),
                               network_attempts=sum(1 for _ in root.glob("pinned_fetch/*/attempt-*/started.json")))))
         return
+    registered = read_json(policy_path).get("options", {}) if policy_path.is_file() else {}
+    complete = args.complete_sites or (args.resume and registered.get("complete"))
     with writer_lock(root / ".site-writer.lock"):
         try:
+            if complete:
+                online = args.fetch_missing or registered.get("complete")
+                if online:
+                    from apo_c_complete_online import complete_online
+                    if (args.resolve_sealed_originals or args.async_delivery or args.fetch_order!="priority"
+                            or args.fetch_workers>4 or args.max_fetch_attempts>2 or args.fetch_deadline>90
+                            or min(args.complete_candidate_limit,args.complete_wall_seconds) < 1
+                            or args.complete_network_revisions<0):
+                        parser.error("complete-site online mode requires fixed priority, at most four lanes and two 90-second attempts")
+                    settings=dict(workers=args.workers,fetch_workers=args.fetch_workers,fetch_attempts=args.max_fetch_attempts,
+                        fetch_deadline=args.fetch_deadline,cache_runs=str(args.apo_cache_runs.resolve()) if args.apo_cache_runs else None,
+                        network_revision_limit=args.complete_network_revisions,candidate_limit=args.complete_candidate_limit,
+                        wall_seconds=args.complete_wall_seconds,cache_before=args.apo_cache_before)
+                    complete_online(root,settings,resume=args.resume)
+                else:
+                    if args.resolve_sealed_originals:
+                        parser.error("offline complete measurements require pinned source inputs")
+                    from apo_c_complete_site import execute_complete
+                    execute_complete(root,args.workers)
+                return
             if args.resume:
                 if not policy_path.is_file():
                     parser.error("no online Run policy found")
@@ -754,7 +901,8 @@ def main():
                            args.fetch_order != "fixed", rounds=args.fetch_order == "rounds",
                            async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot,
                            defer_ineligible_holo=args.defer_ineligible_holo,
-                           max_assembly_instances=args.max_assembly_instances, require_use_policy=args.require_use_policy)
+                           max_assembly_instances=args.max_assembly_instances, require_use_policy=args.require_use_policy,
+                           resolve_sealed_originals=args.resolve_sealed_originals)
         except UsePolicyError as error:
             gap = dict(error.as_receipt(), updated_utc=now())
             durable_json(root / "use_policy.technical.json", gap)

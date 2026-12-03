@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import gemmi
@@ -16,21 +17,39 @@ from holo_archive_runtime import durable_json
 
 
 PAIR_MODE = 'verify_same_deposited_construct_on_both_originals'
+DEPOSITED_SITE_MODE = 'verify_deposited_chain_when_sifts_mapping_is_missing'
+EXACT_SITE_PROOF = 'same_fixed_construct_and_deposited_site_v1'
+EXACT_SEQUENCE_SITE_MODE = 'verify_exact_deposited_sequence_and_organism_at_observed_site'
 
 
-def single_span(mapping, label, entity, author, positions):
-    rows = [m for m in mapping if m.get('struct_asym_id') == label and
-            m.get('chain_id') == author and str(m.get('entity_id')) == str(entity)]
-    if len(rows) != 1:
-        return None
-    row = rows[0]
-    start, end = row['start']['residue_number'], row['end']['residue_number']
-    first, last = row['unp_start'], row['unp_end']
-    if not all(isinstance(n, int) and n > 0 for n in (start, end, first, last)):
-        return None
-    if end < start or end-start != last-first or not positions or not all(start <= p <= end for p in positions):
-        return None
-    return {p: first + p - start for p in positions}
+def site_mapping_segments(mapping, label, entity, author, positions):
+    """Join compatible linear SIFTS segments on one exact deposited chain and accession."""
+    wanted = set(positions)
+    covered = {}
+    for row in mapping:
+        if (row.get("struct_asym_id"), row.get("chain_id"), str(row.get("entity_id"))) != (
+                label, author, str(entity)):
+            continue
+        start, end = row["start"]["residue_number"], row["end"]["residue_number"]
+        first, last = row["unp_start"], row["unp_end"]
+        if not all(type(n) is int and n > 0 for n in (start, end, first, last)):
+            continue
+        part = {p for p in wanted if start <= p <= end}
+        if not part:
+            continue
+        if end-start != last-first:
+            return None
+        for p in part:
+            residue = first + p - start
+            if p in covered and covered[p] != residue:
+                return None
+            covered[p] = residue
+    ordered = sorted(covered)
+    aligned = [covered[p] for p in ordered]
+    if wanted and covered.keys() == wanted and all(a < b for a, b in zip(aligned, aligned[1:])):
+        return covered
+    return None
+
 
 
 def deposited_site(holo, prepared, mapped):
@@ -42,7 +61,7 @@ def deposited_site(holo, prepared, mapped):
         return None
     entity, author = entities.pop(), authors.pop()
     ref = reference_positions(block, deposited[0], author)
-    positions = single_span(mapped, label, entity, author, set(site))
+    positions = site_mapping_segments(mapped, label, entity, author, site)
     if not positions or any(ref.get(p) != u for p, u in positions.items()):
         return None
     return dict(deposited_accession=deposited[0], label=label, entity=entity, author=author,
@@ -72,6 +91,103 @@ def organism_id(block, entity):
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def fixed_deposited_chain_site(block, label, entity, author, positions, *, require_reference=True):
+    """Anchor an observed pocket to one deposited UniProt span on the actual chain."""
+    entities = {ent for lab, ent in block.find('_struct_asym.', ['id', 'entity_id']) if lab == label}
+    authors = {chain for lab, ent, chain in block.find(
+        '_pdbx_poly_seq_scheme.', ['asym_id', 'entity_id', 'pdb_strand_id'])
+        if lab == label and ent == entity}
+    if entities != {entity} or authors != {author}:
+        return None
+    if not require_reference:
+        monomers, taxon = polymer_sequence(block, entity), organism_id(block, entity)
+        wanted = sorted(positions)
+        if not taxon or not monomers or not wanted or not all(1 <= n <= len(monomers) for n in wanted):
+            return None
+        return dict(label=label,entity=entity,author=author,accession=None,taxon=taxon,
+                    site_positions=[[n,None] for n in wanted],construct_length=len(monomers),
+                    monomer_sha256=hashlib.sha256(" ".join(monomers).encode()).hexdigest())
+    refs = block.get_mmcif_category('_struct_ref.')
+    fields = ('id', 'entity_id', 'db_name', 'pdbx_db_accession')
+    ref_rows = [(r, a) for r, e, db, a in zip(*(refs.get(k, ()) for k in fields))
+                if e == entity and str(db).upper() in ('UNP', 'UNIPROT')]
+    if len(ref_rows) != 1:
+        return None
+    ref_id, accession = ref_rows[0]
+    if not isinstance(accession, str) or not re.fullmatch(r'[A-Z0-9]+(?:-[0-9]+)?', accession):
+        return None
+    isoforms = refs.get('pdbx_db_isoform', ())
+    if isoforms:
+        isoform_by_id = dict(zip(refs['id'], isoforms))
+        if isoform_by_id.get(ref_id) not in (None, False, '', '.', '?', accession):
+            return None
+    fields = ('ref_id', 'pdbx_db_accession', 'pdbx_strand_id', 'seq_align_beg',
+              'seq_align_end', 'db_align_beg', 'db_align_end')
+    seq_rows = block.get_mmcif_category('_struct_ref_seq.')
+    spans = {tuple(span) for ref, acc, chains, *span in zip(*(seq_rows.get(k, ()) for k in fields))
+             if ref == ref_id and acc == accession and author in [x.strip() for x in str(chains).split(',')]}
+    if len(spans) != 1 or not all(str(v).isdecimal() for v in next(iter(spans))):
+        return None
+    first, last, start, end = map(int, next(iter(spans)))
+    monomers, taxon = polymer_sequence(block, entity), organism_id(block, entity)
+    wanted = sorted(positions)
+    if (not taxon or not monomers or not wanted or not 1 <= first <= last <= len(monomers)
+            or not 1 <= start <= end or last-first != end-start
+            or not all(first <= n <= last for n in wanted)):
+        return None
+    return dict(label=label, entity=entity, author=author, accession=accession, taxon=taxon,
+                site_positions=[[n, n-first+start] for n in wanted],
+                monomer_sha256=hashlib.sha256(' '.join(monomers).encode()).hexdigest(),
+                construct_length=len(monomers))
+
+
+def fixed_holo_chain_site(holo, prepared, *, require_reference=True):
+    block, _, _, site, accessions = prepared
+    label = holo['binding_label']
+    entities = {ent for lab, ent in block.find('_struct_asym.', ['id', 'entity_id']) if lab == label}
+    authors = {row['author_chain'] for row in site.values()}
+    if len(entities) != 1 or len(authors) != 1 or (require_reference and len(accessions) != 1):
+        return None
+    identity = fixed_deposited_chain_site(block,label,next(iter(entities)),next(iter(authors)),site,
+                                          require_reference=require_reference)
+    if identity is None or (require_reference and identity['accession'] != accessions[0]):
+        return None
+    monomers = polymer_sequence(block, identity['entity'])
+    if any(monomers[n-1] != row['component'] for n, row in site.items()):
+        return None
+    return identity
+
+
+def exact_deposited_pair(holo_site, block, entity, observation, *, allow_other_accession, run=None):
+    """Confirm a full construct, species and exact pocket on the candidate original."""
+    if not holo_site:
+        return None
+    mapping = observation.get('mapped_site', [])
+    positions = {n for n, _ in holo_site['site_positions']}
+    if ({row['holo_label_seq'] for row in mapping} != positions or len(mapping) != len(positions)
+            or any(row['candidate_label_seq'] != row['holo_label_seq'] for row in mapping)):
+        return None
+    candidate = fixed_deposited_chain_site(block, observation['label_asym'], str(entity),
+                                           observation['author_chain'],positions,
+                                           require_reference=holo_site['accession'] is not None)
+    if candidate is None or candidate['monomer_sha256'] != holo_site['monomer_sha256']:
+        return None
+    if candidate['accession'] == holo_site['accession']:
+        if candidate['site_positions'] != holo_site['site_positions']:
+            return None
+    elif not allow_other_accession:
+        return None
+    proof = {'basis': EXACT_SITE_PROOF, 'holo': holo_site, 'candidate': candidate}
+    if candidate['taxon'] != holo_site['taxon']:
+        if run is None:
+            return None
+        species = matching_deposited_species(run, holo_site['taxon'], candidate['taxon'])
+        if species is None:
+            return None
+        proof['shared_species'] = species
+    return proof
+
+
 def taxonomy_species(run, taxon):
     body, receipt = api.cache_get(run, 'taxon/'+taxon, 'https://rest.uniprot.org/taxonomy/'+taxon+'.json')
     row = json.loads(body)
@@ -79,6 +195,17 @@ def taxonomy_species(run, taxon):
         return None, receipt
     species = {str(v['taxonId']) for v in [row, *row.get('lineage', [])] if v.get('rank') == 'species'}
     return (next(iter(species)) if len(species) == 1 else None), receipt
+
+
+def matching_deposited_species(run, left, right, *, cached_only=False):
+    if cached_only and not all((run / 'http' / 'taxon' / f'{taxon}.json').is_file()
+                               for taxon in (left, right)):
+        return None
+    a, left_receipt = taxonomy_species(run, left)
+    b, right_receipt = taxonomy_species(run, right)
+    if a is None or a != b:
+        return None
+    return {'taxon': a, 'receipts': [left_receipt, right_receipt]}
 
 
 def deposited_copy_proof(run, prepared, hsite, block, entity, observation):
@@ -122,7 +249,8 @@ def deposited_copy_proof(run, prepared, hsite, block, entity, observation):
                 pocket_positions=hsite['site_positions'])
 
 
-def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=False):
+def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=False,
+                 recover_deposited_site=False):
     pdb, sid = case['pdb'], case['id']
     if api.sha(Path(case['source_uri'])) != case['identity']['source_sha256']:
         raise ValueError('Holo original differs from frozen input')
@@ -144,17 +272,24 @@ def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=F
         raw, receipt = api.uniprot_mappings(run, pdb)
         mapped = api.relevant_uniprot(case, raw)
         search = {'mappings': mapped, 'sifts_info': receipt, 'searches': []}
-    if not mapped:
+    if not mapped and not recover_deposited_site:
         return None, {'status': 'NO_TARGET_CHAIN_MAPPING'}
     holo, prepared = auto.prepare_holo(case)
     if prepared is None:
         return None, {'status': 'TARGET_OUTSIDE_SINGLE_CHAIN_SCOPE'}
     deposited = set(prepared[4])
     common = set(mapped) & deposited
-    if len(mapped) != 1 and len(common) != 1:
-        return None, {'status': 'UNRESOLVED_TARGET_CHAIN_MAPPING'}
-    accession = next(iter(common if len(common) == 1 else mapped))
-    mode = 'deposited_accession'
+    fixed_site = fixed_holo_chain_site(holo, prepared) if recover_deposited_site else None
+    if not mapped:
+        if fixed_site is None:
+            return None, {'status': 'NO_TARGET_CHAIN_MAPPING'}
+        accession = fixed_site['accession']
+        mode = DEPOSITED_SITE_MODE
+    else:
+        if len(mapped) != 1 and len(common) != 1:
+            return None, {'status': 'UNRESOLVED_TARGET_CHAIN_MAPPING'}
+        accession = next(iter(common if len(common) == 1 else mapped))
+        mode = 'deposited_accession'
     if accession not in deposited:
         if not deposited:
             return None, {'status': 'NO_DEPOSITED_UNIPROT'}
@@ -198,10 +333,13 @@ def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=F
     for identifier in sorted(primary | extra):
         entities[identifier.split('_')[0]].append(identifier)
     route = dict(system_id=sid, holo=pdb, accession=accession, basis='SIFTS_RCSB', identity_mode=mode,
-                 sifts=receipt, mapping=mapped[accession], raw_entities=hits['total_count'], pages=hits['pages'],
+                 sifts=receipt, mapping=mapped.get(accession, {'mappings': []}),
+                 raw_entities=hits['total_count'], pages=hits['pages'],
                  query=hits['query'], self_entities=self_ids, entities=dict(entities),
                  sequence_supplement_entities=sorted(extra), sequence_supplement_query=sequence_query,
                  sequence_supplement_error=supplement_error)
+    if mode == DEPOSITED_SITE_MODE or (extra and fixed_site is not None):
+        route['fixed_deposited_site'] = fixed_site
     status = 'HAS_CANDIDATES' if entities else 'ZERO_CANDIDATES'
     if supplement_error:
         status = 'SUPPLEMENTAL_QUERY_INCOMPLETE'
@@ -210,13 +348,48 @@ def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=F
                        accession_entities=len(primary), supplemental_entities=len(extra))
 
 
+def freeze_exact_site_sequence(run,case):
+    """A search fallback where both fixed structures must prove exact sequence and organism."""
+    holo,prepared = auto.prepare_holo(case)
+    if prepared is None:
+        return None,{"status":"TARGET_OUTSIDE_SINGLE_CHAIN_SCOPE"}
+    block = prepared[0]
+    if [gemmi.cif.as_string(m) for m in block.find_values("_exptl.method")] != ["X-RAY DIFFRACTION"]:
+        return None,{"status":"HOLO_EXPERIMENT_OUTSIDE_SCOPE"}
+    anchored = fixed_holo_chain_site(holo,prepared,require_reference=False)
+    sequence = "".join(prepared[2])
+    if anchored is None or not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
+        return None,{"status":"EXACT_SEQUENCE_TARGET_IDENTITY_UNRESOLVED"}
+    seq_sha=hashlib.sha256(sequence.encode()).hexdigest()
+    node = {"type":"terminal","service":"sequence","parameters":{
+        "sequence_type":"protein","value":sequence,"identity_cutoff":1.0,"evalue_cutoff":1}}
+    result=api.rcsb_query(run,"eq_"+seq_sha,node)
+    entities=defaultdict(list)
+    for hit in sorted({x["identifier"].upper() for x in result["hits"]}):
+        pdb=hit.split("_")[0]
+        if pdb!=case["pdb"]:
+            entities[pdb].append(hit)
+    extra=sorted(e for entries in entities.values() for e in entries)
+    return dict(system_id=case["id"],holo=case["pdb"],accession="EXACT_DEPOSITED_SEQUENCE",
+                identity_mode=EXACT_SEQUENCE_SITE_MODE,fixed_deposited_site=anchored,
+                entities=dict(entities),mapping={"mappings":[]},sequence_supplement_entities=extra,
+                query=result["query"],pages=result["pages"],raw_entities=result["total_count"]), {
+                    "status":"HAS_CANDIDATES" if entities else "ZERO_CANDIDATES",
+                    "identity_mode":EXACT_SEQUENCE_SITE_MODE,"candidates":len(entities)}
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run',type=Path)
-    parser.add_argument('--sequence-if-at-most',type=int,choices=[0,1], help='opt in to an exact RCSB sequence query for sparse accession lists')
+    parser.add_argument('--sequence-if-at-most', type=int,
+                        help='opt in to an exact RCSB sequence query when the accession list has at most this many PDB entries')
+    parser.add_argument('--recover-deposited-site', action='store_true',
+                        help='verify missing SIFTS or exact-sequence alternatives against both fixed chain originals')
     parser.add_argument('--verify-deposited-pair', action='store_true',
                         help='test discordant identifiers using both deposited constructs and the observed site')
+    parser.add_argument("--recover-exact-sequence-on-identity-gap",action="store_true")
     args=parser.parse_args(); root=args.run
+    if args.sequence_if_at_most is not None and args.sequence_if_at_most < 0:
+        parser.error('--sequence-if-at-most cannot be negative')
     if (root/'site_inputs.json').exists() or (root/'sample.json').exists():
         parser.error('freeze routes in a new run directory with samples.json')
     samples=api.read_json(root/'samples.json'); wrapped=[]; outcomes={}
@@ -226,7 +399,16 @@ def main():
         sid = case['id']
         try:
             route, note = freeze_route(root, case, args.sequence_if_at_most,
-                                       verify_deposited_pair=args.verify_deposited_pair)
+                                       verify_deposited_pair=args.verify_deposited_pair,
+                                       recover_deposited_site=args.recover_deposited_site)
+            if args.recover_exact_sequence_on_identity_gap and (note["status"] in
+                    {"UNRESOLVED_TARGET_ALIAS","NO_TARGET_CHAIN_MAPPING","UNRESOLVED_TARGET_CHAIN_MAPPING"}
+                    or note.get("identity_mode")==PAIR_MODE and note.get("candidates",0)<=8):
+                alternate, detail = freeze_exact_site_sequence(root,case)
+                if alternate and alternate["entities"]:
+                    if route is not None:
+                        alternate["prior_accession_route"] = route
+                    route,note=alternate,detail | {"prior_discovery_status":note["status"]}
         except (api.RcsbPageError, requests.RequestException) as error:
             route, note = None, dict(status='TECHNICAL_QUERY_FAILURE', reason=str(error))
         outcomes[sid] = note

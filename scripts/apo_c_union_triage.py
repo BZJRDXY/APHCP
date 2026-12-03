@@ -13,9 +13,9 @@ import apo_c_pair
 import apo_c_pilot
 import apo_c_triplet_regression
 import holo_source_mapping
-from apo_c_pair import (anchored_end_alignment, deposited_tag_positions, exact_aligned_span,
+from apo_c_pair import (anchored_end_alignment, deposited_native_end_scope, deposited_tag_positions, exact_aligned_span,
                         exact_construct_containment, get_sequence, reference_positions, revision,
-                        sequence_map, tagged_end_alignment)
+                        reconcile_native_ends, sequence_map, tagged_end_alignment)
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_triplet_regression import (component_contacts, deposited_metadata, positive_heavy,
                                       residue_index, unobserved_records)
@@ -47,7 +47,8 @@ def existing_original(db, pdb, required_revision=None):
 
 
 def candidate_evidence(run, holo, pdb, source_rows, q, qblock, qstruct, qseq, qsite, db,
-                       fixed_source=None, fixed_origin=None, max_assembly_instances=None, sequence_span_overrides=None):
+                       fixed_source=None, fixed_origin=None, max_assembly_instances=None, sequence_span_overrides=None,
+                       review_native_ends=False):
     source = fixed_source or existing_original(db, pdb)
     source_origin = fixed_origin or 'sealed_catalog_asset_file'
     supplemental = run / 'rank_comparison' / 'supplemental_raw' / f'{pdb}.json'
@@ -102,7 +103,16 @@ def candidate_evidence(run, holo, pdb, source_rows, q, qblock, qstruct, qseq, qs
                 h_author = next(iter(h_authors))
                 h_ref = reference_positions(qblock, common[0], h_author)
                 refs = [reference_positions(block, common[0], chain) for chain in sorted(c_authors)]
-                if refs and refs[0] and all(ref == refs[0] for ref in refs):
+                corrected = None
+                if review_native_ends:
+                    h_end = deposited_native_end_scope(qblock, common[0], h_author, len(qseq))
+                    c_ends = [deposited_native_end_scope(block, common[0], chain, len(cseq))
+                              for chain in sorted(c_authors)]
+                    if c_ends and c_ends[0] and all(end == c_ends[0] for end in c_ends):
+                        corrected = reconcile_native_ends(qseq, cseq, mapping, alignment, qsite, h_end, c_ends[0])
+                if corrected:
+                    mapping, alignment = corrected
+                elif refs and refs[0] and all(ref == refs[0] for ref in refs):
                     h_tags = deposited_tag_positions(qblock, common[0], h_author)
                     c_tags = set.intersection(*(deposited_tag_positions(block, common[0], chain) for chain in c_authors))
                     tagged = tagged_end_alignment(qseq, cseq, alignment, h_ref, refs[0], qsite, h_tags, c_tags)

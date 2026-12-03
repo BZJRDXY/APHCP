@@ -4,6 +4,7 @@ import argparse
 import json
 import time
 from pathlib import Path
+from itertools import product
 
 import apo_c_autopilot as auto
 import gemmi
@@ -11,10 +12,16 @@ import numpy as np
 from apo_c_coordinate_screen import prepare, rank_sites
 from apo_c_holo_reference import HoloReferenceFileError, check_reference_file, resolve_holo_reference
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
+from apo_c_copy_route import ROUTE, readback_clearance
+from apo_c_component_routes import (COFACTOR, MIXED, NONMETAL, retained_cofactor,
+                                     measured_nonmetal_clearance, mixed_components_complete)
+from apo_c_site_guard import (NEIGHBORHOOD_VERSION, PERIPHERAL_STERIC, candidate_neighborhood,
+                             crystal_steric_clearance, flatten, holo_neighborhood, steric_margin)
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_run import query, site_path, writer_lock
 from apo_c_use_decisions import UsePolicyError, current_decisions
 from holo_archive_runtime import durable_json
+from holo_source_mapping import assembly_instances
 from scipy.spatial import cKDTree
 from verify_apo_c_autopilot import (
     atoms,
@@ -25,9 +32,30 @@ from verify_apo_c_autopilot import (
 
 
 
-def readback_construct(case, holo, candidate_path, observation, proof):
+def readback_construct(case, holo, candidate_path, observation, proof, *, run=None):
     import hashlib
+    from apo_c_discovery_routes import EXACT_SITE_PROOF, fixed_deposited_chain_site, matching_deposited_species
     from apo_c_pair import reference_positions
+
+    if proof.get('basis') == EXACT_SITE_PROOF:
+        positions = {row['label_seq'] for row in holo['site_residues']}
+        sides = ((case['source_uri'], holo['binding_label'], holo['site_residues'][0]['author_chain'], 'holo'),
+                 (candidate_path, observation['label_asym'], observation['author_chain'], 'candidate'))
+        for path, label, author, side in sides:
+            block = gemmi.cif.read(path).sole_block()
+            expected = proof[side]
+            if fixed_deposited_chain_site(block,label,expected['entity'],author,positions,
+                                           require_reference=expected['accession'] is not None) != expected:
+                return False
+        left, right = proof['holo']['taxon'], proof['candidate']['taxon']
+        if left != right:
+            if run is None or not proof.get('shared_species'):
+                return False
+            if matching_deposited_species(run, left, right, cached_only=True) != proof['shared_species']:
+                return False
+        mapping = observation['mapped_site']
+        return (len(mapping) == len(positions) and {row['holo_label_seq'] for row in mapping} == positions
+                and all(row['holo_label_seq'] == row['candidate_label_seq'] for row in mapping))
 
     signatures = []
     canonical = dict((int(k), int(v)) for k, v in proof['pocket_positions'])
@@ -51,7 +79,97 @@ def readback_construct(case, holo, candidate_path, observation, proof):
     return signatures == [proof['monomer_sequence_sha256']]*2
 
 
-def real_site(case, holo, candidate, obs):
+def verify_native_end_reconciliation(case, holo, original, entity, observation):
+    from apo_c_pair import deposited_native_end_scope, get_sequence, reconcile_native_ends, sequence_map
+    from holo_source_mapping import assembly_instances
+
+    trace = entity['sequence_alignment']
+    accession, = entity['common_uniprot']
+    h_block = gemmi.cif.read(case['source_uri']).sole_block()
+    c_block = gemmi.cif.read(original).sole_block()
+    hs, cs = (gemmi.make_structure_from_block(block) for block in (h_block, c_block))
+    hi = assembly_instances(hs, holo['identity']['assembly'], hs[0])
+    ci = assembly_instances(cs, observation['assembly'], cs[0])
+    q = get_sequence(hs, hi[holo['binding_instance']][2])
+    c = get_sequence(cs, ci[observation['instance']][2])
+    h_author = holo['site_residues'][0]['author_chain']
+    prior, comparison = sequence_map(q, c)
+    positions = {row['holo_label_seq']: row['candidate_label_seq'] for row in observation['mapped_site']}
+    recalculated = reconcile_native_ends(
+        q, c, prior, comparison, positions,
+        deposited_native_end_scope(h_block, accession, h_author, len(q)),
+        deposited_native_end_scope(c_block, accession, observation['author_chain'], len(c)))
+    return bool(recalculated and recalculated[1] == trace
+                and all(recalculated[0].get(i) == j for i, j in positions.items()))
+
+
+def compatible_local_placements(hr, cr, ho, co, register, target_atoms, budget=64):
+    """Test independent, observed anchor alternatives without synchronizing unrelated labels."""
+    def observed(residue, operator):
+        if residue is None:
+            return []
+        coords = [operator.transform.apply(atom.pos) for atom in residue if atom.name=="CA" and atom.occ>0]
+        return list({tuple(point):point for point in coords}.values())
+
+    anchors=[(observed(hr.get(i),ho), observed(cr.get(j),co)) for i,j in register.items()]
+    if len(anchors)<4 or any(not h or not c for h,c in anchors):
+        return None,"NONMETAL_CONFORMER_ANCHORS_INCOMPLETE"
+    possibilities=1
+    choices=[]
+    for h,c in anchors:
+        choices.append(list(product(h,c)))
+        possibilities*=len(choices[-1])
+    if possibilities>budget:
+        return None,"NONMETAL_CONFORMER_BUDGET"
+    trials=[]
+    for variant in product(*choices):
+        left,right=zip(*variant)
+        for keep in (range(len(left)), [i for i in range(len(left)) if i!=len(left)//2]):
+            l,r=[left[i] for i in keep],[right[i] for i in keep]
+            arrays=tuple(np.array([tuple(v) for v in points]) for points in (l,r))
+            if min(np.linalg.matrix_rank(x-x.mean(axis=0)) for x in arrays)<2:
+                return None,"NONMETAL_CONFORMER_ANCHORS_DEGENERATE"
+            fit=gemmi.superpose_positions([gemmi.Position(*x) for x in r], [gemmi.Position(*x) for x in l])
+            if not np.isfinite(fit.rmsd) or fit.rmsd>1.5:
+                return None,"NONMETAL_CONFORMER_ALIGNMENT_UNSTABLE"
+            trials.append(np.array([tuple(fit.transform.apply(pos)) for _,pos in target_atoms]))
+    if not trials or max(float(np.max(np.linalg.norm(x-trials[0],axis=1))) for x in trials)>1.5:
+        return None,"NONMETAL_CONFORMER_PROJECTION_UNSTABLE"
+    return trials,None
+
+
+def complete_nonmetal_assessment(candidate, obs, c, ci, co, hr, cr, ho, target_atoms, target_elements, footprint):
+    probes,reason=compatible_local_placements(hr,cr,ho,co,footprint,target_atoms)
+    if probes is None:
+        return {"status":reason}
+    block=gemmi.cif.read(candidate).sole_block()
+    fixed=assembly_instances(c,obs["assembly"],c[0],include_water=True)
+    clearance=measured_nonmetal_clearance(block,fixed,obs,probes,target_elements)
+    if clearance["status"]!="OBSERVED_PERIPHERAL_NONMETAL":
+        return clearance
+    for points in probes:
+        crystal=crystal_steric_clearance(c,obs,co,points,target_elements)
+        if not (crystal or {}).get("separated"):
+            return {"status":"NONMETAL_CRYSTAL_PROJECTION_UNRESOLVED","component_checks":clearance}
+    tree=cKDTree(probes[0])
+    for key,(operator,rows) in ci.items():
+        for _,residue in rows:
+            if residue.is_water() or (key==obs["instance"] and residue.entity_type==gemmi.EntityType.Polymer):
+                continue
+            heavy=[a for a in residue if not a.element.is_hydrogen]
+            positions=[tuple(operator.transform.apply(a.pos)) for a in heavy]
+            if not positions or min(tree.query(positions)[0])>6:
+                continue
+            if any(a.occ<=0 for a in heavy):
+                return {"status":"NONMETAL_CONTEXT_ZERO_OCCUPANCY","component_checks":clearance}
+            elements=[a.element.name for a in heavy]
+            if any((margin:=steric_margin(t,target_elements,positions,elements)) is None or margin<0 for t in probes):
+                return {"status":"NONMETAL_ASSEMBLY_PROJECTION_UNRESOLVED","component_checks":clearance}
+    return clearance | {"tested_anchor_placements":len(probes)}
+
+
+def real_site(case, holo, candidate, obs, *, measure_neighborhood=False, review_peripheral_context=False,
+              review_deep_overlap=False):
     h = gemmi.read_structure(case["source_uri"])
     c = gemmi.read_structure(candidate)
     hi = instances(h, holo["identity"]["assembly"])
@@ -63,11 +181,17 @@ def real_site(case, holo, candidate, obs):
     hr = {r.label_seq: r for _, r in hrows if r.label_seq}
     cr = {r.label_seq: r for _, r in crows if r.label_seq}
     target_points = []
+    target_atoms = []
+    target_elements = []
     for key, _, _, _, chain, num, comp in case["identity"]["target_residue_instances"]:
         ope, rows = hi[key]
         selected = [r for a, r in rows if a == chain and str(r.seqid) == num and r.name == comp]
         assert len(selected) == 1
         target_points.extend(atoms(selected[0], ope))
+        if measure_neighborhood:
+            target_atoms.extend((a.altloc, ope.transform.apply(a.pos)) for a in selected[0]
+                                if a.occ > 0 and not a.element.is_hydrogen)
+            target_elements.extend(a.element.name for a in selected[0] if a.occ > 0 and not a.element.is_hydrogen)
     footprint = {row["holo_label_seq"]: row["candidate_label_seq"] for row in obs["mapped_site"]}
     ha = []
     ca = []
@@ -94,9 +218,14 @@ def real_site(case, holo, candidate, obs):
                 ca.append(y)
         if j in cr:
             n_atoms += len(names(cr[j]))
+    proof = (retained_cofactor(case, holo, candidate, obs, h, c,
+                               review_peripheral_context=review_peripheral_context)
+             if measure_neighborhood and obs.get("readback_route")==COFACTOR else None)
+    peripheral_shell = proof.get("peripheral_shell_variation") if proof else None
     rivals = []
     near = []
     projects = None
+    placed = None
     if target_points and len(ha) >= 3 and all(
         np.linalg.matrix_rank(np.asarray(points) - np.mean(points, axis=0)) >= 2 for points in (ha, ca)
     ):
@@ -107,6 +236,41 @@ def real_site(case, holo, candidate, obs):
         placed = np.array([list(sup.transform.apply(gemmi.Position(*p))) for p in target_points])
         if np.isfinite(sup.rmsd) and np.isfinite(placed).all():
             projects = cKDTree(placed)
+    steric_component = any(row.get("basis") == PERIPHERAL_STERIC
+                           for row in obs["decision"].get("noncompetitive_companions", ()))
+    require_surface_check = steric_component or peripheral_shell is not None
+    surface_check = None
+    if require_surface_check and measure_neighborhood and projects is not None and sup.rmsd <= 1 and all(
+            alt == chr(0) for alt, _ in target_atoms):
+        surface_check = crystal_steric_clearance(c, obs, co, placed, target_elements)
+        if peripheral_shell is not None:
+            margin = steric_margin(placed, target_elements, peripheral_shell["candidate_atom_coordinates"],
+                                   peripheral_shell["elements"])
+            if margin is None or margin < 0:
+                surface_check = {"separated": False, "independent_shell_margin_A": margin}
+            elif surface_check is not None:
+                surface_check["independent_shell_margin_A"] = round(margin, 5)
+    if peripheral_shell is not None and not (surface_check or {}).get("separated"):
+        proof = None
+    retained = (proof["candidate"], ci[proof["candidate"]["instance"]][0].transform) if proof else None
+    if surface_check and surface_check["separated"]:
+        for key, (op, rows) in ci.items():
+            for _, res in rows:
+                if res.is_water() or (key == ck and res.entity_type == gemmi.EntityType.Polymer):
+                    continue
+                heavy = [a for a in res if a.occ > 0 and not a.element.is_hydrogen]
+                xyz = [list(op.transform.apply(a.pos)) for a in heavy]
+                if not xyz or min(projects.query(xyz)[0]) > 6:
+                    continue
+                margin = steric_margin(placed, target_elements, xyz, [a.element.name for a in heavy])
+                if margin is None or margin < 0:
+                    surface_check.update(separated=False, assembly_margin_A=margin)
+                    break
+            if not surface_check["separated"]:
+                break
+    if peripheral_shell is not None and surface_check and not surface_check["separated"]:
+        proof = None
+        retained = None
     tree = cKDTree(candidate_site) if candidate_site else None
     if tree:
         for key, (op, rows) in ci.items():
@@ -130,9 +294,62 @@ def real_site(case, holo, candidate, obs):
                 }
                 if ds <= 4:
                     near.append(item)
-                if dprobe is not None and dprobe <= 2:
+                retained_this = proof and (
+                    key, auth, str(res.seqid), res.name) == tuple(
+                    proof["candidate"][k] for k in ("instance", "author_chain", "author_seq", "component"))
+                if dprobe is not None and dprobe <= 2 and not retained_this:
                     rivals.append(item)
+    expanded = {}
+    if measure_neighborhood:
+        target_conformers, local_fits = [], []
+        if projects is not None:
+            alternatives = sorted({alt for alt, _ in target_atoms if alt != chr(0)}) or [chr(0)]
+            positions = {}
+            for alt in alternatives:
+                indices = [i for i, (atom_alt, _) in enumerate(target_atoms) if atom_alt in (alt, chr(0))]
+                positions[alt] = [target_atoms[i][1] for i in indices]
+                probes = [tuple(sup.transform.apply(pos)) for pos in positions[alt]]
+                elements = [target_elements[i] for i in indices]
+                target_conformers.append((alt, probes, elements) if review_deep_overlap else (alt, probes))
+            if (review_deep_overlap or obs.get("readback_route")==NONMETAL) and len(ha) >= 4:
+                hca, cca = np.array(ha), np.array(ca)
+                for drop in sorted({0, len(ha) // 2, len(ha) - 1}):
+                    keep = np.arange(len(ha)) != drop
+                    anchors = (hca[keep], cca[keep])
+                    if any(np.linalg.matrix_rank(x - x.mean(axis=0)) < 2 for x in anchors):
+                        continue
+                    other = gemmi.superpose_positions([gemmi.Position(*p) for p in anchors[1]],
+                                                      [gemmi.Position(*p) for p in anchors[0]])
+                    if np.isfinite(other.rmsd) and other.rmsd <= 1.5:
+                        local_fits.append({alt: [tuple(other.transform.apply(pos)) for pos in pts]
+                                           for alt, pts in positions.items()})
+        expanded = dict(
+            neighborhood_version=NEIGHBORHOOD_VERSION,
+            candidate_neighborhood=candidate_neighborhood(
+                c, obs, co, target_conformers,
+                sup.rmsd if projects is not None else None, retained=retained, additional_fits=local_fits,
+            ),
+            holo_neighborhood=holo_neighborhood(
+                case["source_uri"], holo["source_sha256"], int(holo["identity"]["model_scope"][0]), hk.split(".", 1)[1], flatten(ho.transform),
+                tuple(tuple(point) for point in target_points),
+                tuple((key.split(".", 1)[1], flatten(op.transform)) for key, (op, _) in hi.items()),
+            ),
+        )
+    if require_surface_check:
+        expanded["peripheral_surface_readback"] = surface_check
+    if obs.get("readback_route") == NONMETAL:
+        expanded["nonmetal_readback"] = (complete_nonmetal_assessment(candidate,obs,c,ci,co,hr,cr,ho,
+            target_atoms,target_elements,footprint) if measure_neighborhood and projects is not None
+            else {"status":"NONMETAL_CONFORMER_PROJECTION_UNRESOLVED"})
+    if obs.get("readback_route") == COFACTOR:
+        expanded["retained_cofactor"] = proof
+    elif obs.get("readback_route") == MIXED:
+        clearance = readback_clearance(obs["decision"], {"nonwater_near_pocket":near,
+                                        "local_ca_rmsd_independent_A":None if projects is None else sup.rmsd})
+        clearance["observed_component_atoms_complete"] = mixed_components_complete(candidate, obs)
+        expanded["mixed_component_clearance"] = clearance
     return dict(
+        **expanded,
         missing_or_different=missing,
         mapped=len(footprint),
         atom_names_observed=n_atoms,
@@ -221,6 +438,24 @@ def _native_receipt(root, sid, p):
     folder.mkdir(parents=True, exist_ok=True)
     checked = folder / (p + ".verified.json")
     fingerprint = sha(pth / "screen.json")
+    policy = current_decisions(root)
+    cfg = read_json(root / "run.json")
+    flags = ("review_native_ends", "review_peripheral_context", "review_deep_overlap", "review_site_variants")
+    manifest = root / "site_inputs.json"
+    frozen = read_json(manifest) if manifest.is_file() else {}
+    if any(frozen.get(k, False) != cfg.get(k, False) for k in flags):
+        raise ValueError("frozen review profile changed; screen into a new run")
+    if any(cfg.get(k) for k in flags):
+        if any(frozen.get(k) != cfg.get(k) for k in ("component_route", "use_decisions")):
+            raise ValueError("component route or use evidence does not match frozen screening")
+        fingerprints = frozen["code_sha256"]
+        for module in ("verify_apo_c_coordinate_screen", "apo_c_use_decisions", "apo_c_site_guard",
+                       "apo_c_component_routes", "apo_c_pair", "apo_c_science"):
+            if fingerprints.get(module) != sha(Path(__file__).with_name(module + ".py")):
+                raise ValueError("frozen readback program changed; screen into a new run")
+    routing = cfg.get("route_complete_nearby_copies") or cfg.get("component_route")
+    if routing and not policy.neighborhood_required:
+        raise ValueError("copy route requires the registered neighborhood use qualification")
     first_verified = None
     if checked.is_file():
         prior = read_json(checked)
@@ -273,11 +508,11 @@ def _native_receipt(root, sid, p):
     if asset_record.is_file() and read_json(asset_record).get("screen_sha256") == fingerprint:
         evidence["materialized_assemblies"] = read_json(asset_record)["materialized_assemblies"]
     else:
-        evidence["materialized_assemblies"] = auto.materialize_candidate(evidence, p, folder, 0)
+        evidence["materialized_assemblies"] = auto.materialize_candidate(evidence, p, folder, 0, include_routed=routing)
     evidence["screen_sha256"] = fingerprint
     durable_json(asset_record, evidence)
     row = {"pdb": p, "evidence_path": str(asset_record)}
-    delivered = auto.deliver_observations(case, holo, prepared, [row], folder, holo_reference=reference)
+    delivered = auto.deliver_observations(case, holo, prepared, [row], folder, holo_reference=reference, include_routed=routing)
     if len(delivered) != len(result["copies"]):
         raise ValueError("accepted copy omitted")
     for v in delivered:
@@ -308,13 +543,37 @@ def _native_receipt(root, sid, p):
         )
         v['construct_comparison'] = o['decision']['construct_comparison']
         v['site_observation'] = o['decision']['site_observation']
+        if v['construct_comparison']['status']=="DEPOSITED_VARIANT_WITH_OBSERVED_SITE_SUPPORT":
+            from apo_c_science import compare_deposited_site_variant
+            hb,hs=prepared[:2]
+            cb=gemmi.cif.read(original['path']).sole_block()
+            cs=gemmi.make_structure_from_block(cb)
+            base=dict(v['construct_comparison'],status="UNRESOLVED")
+            if compare_deposited_site_variant(holo,hb,cb,hs,cs,e,o,base)!=v['construct_comparison']:
+                raise DeliveryGeometryRejected(f"site variant scope differs on readback: {h} {p}")
+        if e['sequence_alignment'].get('native_end_evidence'):
+            if not verify_native_end_reconciliation(case, holo, original['path'], e, o):
+                raise DeliveryGeometryRejected(f'deposited termini differ on readback: {h} {p}')
         if o.get('deposited_identity_proof'):
-            if not readback_construct(case, holo, v['apo_original']['path'], o, o['deposited_identity_proof']):
+            if not readback_construct(case, holo, v['apo_original']['path'], o, o['deposited_identity_proof'], run=root):
                 raise DeliveryGeometryRejected(f'construct identity differs on readback: {h} {p}')
             v['deposited_identity_proof'] = o['deposited_identity_proof']
             v['query_accession'] = query(root, sid)['accession']
         qc = check_observation(case, holo, evidence, e, o)
-        extra = real_site(case, holo, v["apo_original"]["path"], o)
+        extra = real_site(case, holo, v["apo_original"]["path"], o,
+                          measure_neighborhood=policy.neighborhood_required,
+                          review_peripheral_context=cfg.get("review_peripheral_context", False),
+                          review_deep_overlap=cfg.get("review_deep_overlap", False))
+        if "peripheral_surface_readback" in extra:
+            v["peripheral_surface_check_required"] = True
+        if routed := o.get("readback_route"):
+            v["readback_route"] = routed
+            if routed == ROUTE:
+                extra["copy_route_clearance"] = readback_clearance(o["decision"], extra)
+            if routed == COFACTOR:
+                v["retained_cofactor"] = extra["retained_cofactor"]
+            if routed == MIXED:
+                v["mixed_component_clearance"] = extra["mixed_component_clearance"]
         measured = extra["local_ca_rmsd_independent_A"]
         saved = cp["geometry"].get("pocket_after_pocket_fit_A")
         # An unlocatable copy still has native observations. The current-use
@@ -330,7 +589,7 @@ def _native_receipt(root, sid, p):
                 )
             )
             and not extra["missing_or_different"]
-            and not extra["projected_ligand_clashes"]
+            and (routing or not extra["projected_ligand_clashes"])
             and same_measure
         )
         if not checks_ok:
@@ -388,6 +647,28 @@ def audit_run(root, controls, *, require_use_policy=False):
             assets.update(pair["assets"])
             site_entries.append([sid, p])
             all_deliveries.append([h if pdbs.count(h) == 1 else sid, p])
+        config = read_json(root / "run.json")
+        if config.get("route_complete_nearby_copies") or config.get("component_route"):
+            from apo_c_coordinate_screen import order_key
+
+            def final_key(item):
+                spec, receipt = item
+                screen = read_json(site_path(root, sid) / "screen" / spec["pdb"] / "screen.json")
+                fields = ("assembly", "model", "instance")
+                copies = {tuple(row[k] for k in fields): row for row in screen["copies"]}
+                keys = [tuple(row["apo_observation"][k] for k in fields) for row in receipt["records"]]
+                return min((int(bool(copies[key].get("readback_route"))), *order_key(copies[key]))
+                           for key in keys)
+
+            ordered = sorted(accepted, key=lambda item: (final_key(item), item[0]["pdb"]))
+            accepted = []
+            previous = None
+            for number, (spec, receipt) in enumerate(ordered, 1):
+                key = final_key((spec, receipt))
+                if key != previous:
+                    final_rank = number
+                    previous = key
+                accepted.append((dict(spec, rank=final_rank), receipt))
         # A geometry veto in offline mode can remove a member of a rank tie.
         ties = {}
         for spec, _ in accepted:

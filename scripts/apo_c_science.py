@@ -7,7 +7,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from apo_c_literature import deposited_apo
-from apo_c_pair import align_coordinates, get_sequence, reference_segments
+from apo_c_site_guard import PERIPHERAL_STERIC, steric_margin
+from apo_c_pair import align_coordinates, ca, get_sequence, reference_positions, reference_segments
 from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
 from holo_source_mapping import assembly_instances, connection_edges, observed_endpoint
 
@@ -353,19 +354,27 @@ def compare_construct(alignment, hres, hop, holo_site, cres, op, site_coords, as
         return {'status': 'IDENTICAL'}
     record = {'status': 'UNRESOLVED', 'unaligned_holo_positions': left,
               'unaligned_candidate_positions': right}
-    if (alignment['identity_on_aligned_positions'] != 1
+    if alignment.get('mismatches'):
+        record['substitutions'] = alignment['mismatches']
+    certified = alignment.get('terminal_substitutions', []) if alignment.get('native_end_evidence') else []
+    if ((alignment['identity_on_aligned_positions'] != 1 and
+         (not certified or alignment.get('mismatches') != certified))
             or not end_segments_only(left, alignment['query_length'])
             or not end_segments_only(right, alignment['candidate_length'])
-            or set(left).intersection(holo_site)):
+            or (set(left) | {r['holo_label_seq'] for r in certified}).intersection(holo_site)):
         return record
     holo_coords = [a['xyz'] for p in holo_site for a in positive_heavy(hres[p][1], hop)]
     if alignment.get('native_ranges'):
         record['native_ranges'] = alignment['native_ranges']
         record['expression_tag_positions'] = alignment['expression_tag_positions']
         record['scope'] = 'observable_site_with_terminal_construct_difference'
+    if alignment.get('native_end_evidence'):
+        record['native_end_evidence'] = alignment['native_end_evidence']
     blocking = None
-    for side, positions, index, operator, site in (('holo', left, hres, hop, holo_coords),
-                                                  ('candidate', right, cres, op, site_coords)):
+    holo_differences = sorted(set(left) | {r['holo_label_seq'] for r in certified})
+    candidate_differences = sorted(set(right) | {r['candidate_label_seq'] for r in certified})
+    for side, positions, index, operator, site in (('holo', holo_differences, hres, hop, holo_coords),
+                                                  ('candidate', candidate_differences, cres, op, site_coords)):
         extension = []
         visible = []
         for p in positions:
@@ -673,35 +682,41 @@ def coordinate_target_blockers(holo):
     return blockers
 
 
-def peripheral_nonpolymer_evidence(holo_structure, candidate, holo_geometry, obs, facts, block):
+def peripheral_nonpolymer_evidence(holo_structure, candidate, holo_geometry, obs, facts, block,
+                                   *, residue_mapping=None, verify_steric_surfaces=False):
     """Require consistent local projections and observed atoms around the complete target."""
     hop, hres, members, _, holo_assembly, receptor = holo_geometry
-    if len(members) != 1 or facts['occupied_subsites'] or facts['site_metal_coordination']:
+    if (len(members) != 1 or facts['occupied_subsites']
+            or (facts['site_metal_coordination'] and not verify_steric_surfaces)):
         return []
     member, target, footprint = members[0]
     contacts = facts['unresolved_nonwater_contacts']
-    if any(c['kind'] != 'nonpolymer' or c['component'] == member['component'] for c in contacts):
+    if verify_steric_surfaces:
+        contacts = [c for c in contacts if c['kind'] == 'nonpolymer' and c['component'] != member['component']]
+    if not contacts or any(c['kind'] != 'nonpolymer' or c['component'] == member['component'] for c in contacts):
         return []
     assembly = assembly_instances(candidate, str(obs['assembly']), candidate[0], include_water=True)
     cop, _, rows = assembly[obs['instance']]
     cres = residue_index(rows)
-    hseq = ''.join(get_sequence(holo_structure, holo_assembly[receptor][2]))
-    cseq = ''.join(get_sequence(candidate, rows))
-    if hseq == cseq:
-        offset = 0
-    elif cseq.count(hseq) == 1:
-        offset = cseq.index(hseq)
-    elif hseq.count(cseq) == 1:
-        offset = -hseq.index(cseq)
-    else:
-        return []
+    if residue_mapping is None:
+        hseq = ''.join(get_sequence(holo_structure, holo_assembly[receptor][2]))
+        cseq = ''.join(get_sequence(candidate, rows))
+        if hseq == cseq:
+            offset = 0
+        elif cseq.count(hseq) == 1:
+            offset = cseq.index(hseq)
+        elif hseq.count(cseq) == 1:
+            offset = -hseq.index(cseq)
+        else:
+            return []
+        residue_mapping = {i: i + offset for i in hres}
     mapped = {r['holo_label_seq']: r['candidate_label_seq'] for r in obs['mapped_site']}
-    if footprint != set(mapped) or any(i + offset != j for i, j in mapped.items()):
+    if footprint != set(mapped) or any(residue_mapping.get(i) != j for i, j in mapped.items()):
         return []
 
     anchors = []
     for i in sorted(hres):
-        j = i + offset
+        j = residue_mapping.get(i)
         if j not in cres or hres[i][1].name != cres[j][1].name:
             continue
         atoms = [[a['xyz'] for a in positive_heavy(res, op) if a['name'] == 'CA' and not a['altloc']]
@@ -737,6 +752,7 @@ def peripheral_nonpolymer_evidence(holo_structure, candidate, holo_geometry, obs
     if len(fits) != 2:
         return []
     probes = [cKDTree(points) for _, points in fits]
+    elements = [a['element'] for a in member['observed_heavy_atoms'] if not a['altloc']]
     evidence = []
     for instance, (op, _, residues) in assembly.items():
         for author, residue in residues:
@@ -747,7 +763,14 @@ def peripheral_nonpolymer_evidence(holo_structure, candidate, holo_geometry, obs
                 continue
             points = [list(op.transform.apply(a.pos)) for a in atoms]
             distances = [float(min(probe.query(points)[0])) for probe in probes]
-            if min(distances) <= 4:
+            margins = []
+            if verify_steric_surfaces and min(distances) < 6:
+                margins = [steric_margin(points_from_fit, elements, points, [a.element.name for a in atoms])
+                           for _, points_from_fit in fits]
+                # A newly routed copy needs a clear assembly in both poses.
+                if any(m is None or m < 0 for m in margins):
+                    return []
+            elif not verify_steric_surfaces and min(distances) <= 4:
                 return []
             for contact in contacts:
                 if (contact['instance'], contact['author_chain'], contact['author_seq'], contact['component']) != (
@@ -756,16 +779,116 @@ def peripheral_nonpolymer_evidence(holo_structure, candidate, holo_geometry, obs
                 names = ccd_heavy_atoms(block, residue.name)
                 if (len(atoms) < 3 or sorted(a.name for a in atoms) != names
                         or any(a.occ < .95 or a.altloc not in ('\0', ' ', '.', '?') for a in atoms)
-                        or min(distances) <= 5):
+                        or (not verify_steric_surfaces and min(distances) <= 5)):
                     return []
-                evidence.append(contact | {'basis': 'PERIPHERAL_NONPOLYMER_STABLE_LOCAL_FITS',
-                                           'projection_anchor_counts': [n for n, _ in fits],
-                                           'component_distance_to_projected_target_A': [round(d, 4) for d in distances]})
+                measured = {'projection_anchor_counts': [n for n, _ in fits],
+                            'component_distance_to_projected_target_A': [round(d, 4) for d in distances]}
+                if verify_steric_surfaces:
+                    measured.update(basis=PERIPHERAL_STERIC,
+                                    surface_margin_A=[None if m is None else round(m, 5) for m in margins])
+                else:
+                    measured['basis'] = 'PERIPHERAL_NONPOLYMER_STABLE_LOCAL_FITS'
+                evidence.append(contact | measured)
     return evidence if len(evidence) == len(contacts) else []
 
 
+def corroborated_site_mapping(holo, holo_block, candidate_block, observation, accession):
+    # Use the deposited reference independently of the sequence alignment before measuring a changed construct.
+    authors = {r['author_chain'] for r in holo['site_residues']}
+    if len(authors) != 1:
+        return {}
+    h_positions = reference_positions(holo_block, accession, next(iter(authors)))
+    c_positions = reference_positions(candidate_block, accession, observation['author_chain'])
+    inverse = {position: label for label, position in c_positions.items()}
+    return {label: inverse[position] for label, position in h_positions.items() if position in inverse}
+
+
+def compare_deposited_site_variant(holo, hblock, cblock, hs, cs, entity, obs, comparison):
+    """Accept position-specific structural comparability with fully measured local support."""
+    if comparison["status"]!="UNRESOLVED" or len(entity.get("common_uniprot",()))!=1:
+        return None
+    ref,=entity["common_uniprot"]
+    hi=assembly_instances(hs,holo["identity"]["assembly"],hs[0],include_water=True)
+    ci=assembly_instances(cs,obs["assembly"],cs[0],include_water=True)
+    hk,ck=holo["binding_instance"],obs["instance"]
+    ho,_,hrows=hi[hk]
+    co,_,crows=ci[ck]
+    ha = {a for a,r in hrows if r.entity_type==gemmi.EntityType.Polymer}
+    if len(ha)!=1:
+        return None
+    href=reference_positions(hblock,ref,next(iter(ha)))
+    cref=reference_positions(cblock,ref,obs["author_chain"])
+    site=obs["mapped_site"]
+    register={r["holo_label_seq"]:r["candidate_label_seq"] for r in site
+              if r.get("same_residue_component") and not r.get("missing_relative_holo_heavy_atoms")}
+    if len(register)!=len(site) or any(i not in href or href[i]!=cref.get(j) for i,j in register.items()):
+        return None
+    sh,sc=residue_index(hrows),residue_index(crows)
+    hra={a: a0 for a,a0 in href.items() if a in sh}
+    cra={a0: a for a,a0 in cref.items() if a in sc}
+    if len(cra)!=len({p for p in cref if p in sc}):
+        return None
+    difference=[set(comparison.get("unaligned_holo_positions",())),set(comparison.get("unaligned_candidate_positions",()))]
+    for change in comparison.get("substitutions",()):
+        difference[0].add(change["holo_label_seq"])
+        difference[1].add(change["candidate_label_seq"])
+    if not all(end_segments_only(list(comparison.get(f"unaligned_{name}_positions",())),
+                                 entity["sequence_alignment"][field])
+               for name,field in (("holo","query_length"),("candidate","candidate_length"))):
+        return None
+    def assess(rows, operator, system, selected, pocket, changed):
+        p=np.array([a["xyz"] for i in pocket for a in positive_heavy(rows[i][1],operator)])
+        if len(p)<3 or any(i not in rows or not positive_heavy(rows[i][1],operator) for i in changed):
+            return None
+        tree=cKDTree(p)
+        support={i for i,(_,r) in rows.items() if (a:=positive_heavy(r,operator)) and
+                 min(tree.query([x["xyz"] for x in a])[0])<=6}
+        if support&changed:
+            return None
+        satellites=[a["xyz"] for k,(op,label,z) in system.items() if k!=selected for _,r in z
+                    if r.entity_type==gemmi.EntityType.Polymer for a in positive_heavy(r,op)
+                    if min(tree.query(a["xyz"])[0],6)<6]
+        interface=cKDTree(satellites) if satellites else None
+        if interface and any(min(interface.query([a["xyz"] for a in positive_heavy(rows[i][1],operator)])[0])<=4
+                             for i in changed):
+            return None
+        return support
+    near_h=assess(sh,ho,hi,hk,set(register),difference[0])
+    near_c=assess(sc,co,ci,ck,set(register.values()),difference[1])
+    if near_h is None or near_c is None or any(p not in hra or hra[p] not in cra for p in near_h):
+        return None
+    inverse_h={canonical:p for p,canonical in hra.items()}
+    if len(inverse_h)!=len(hra) or any(p not in cref or cref[p] not in inverse_h for p in near_c):
+        return None
+    support={(i,cra[hra[i]]) for i in near_h}|{(inverse_h[cref[j]],j) for j in near_c}
+    witness=[]
+    holo_ca,candidate_ca=[],[]
+    for i,j in sorted(support):
+        h,c=sh[i][1],sc[j][1]
+        ah={a["name"] for a in positive_heavy(h,ho) if not a["altloc"]}
+        ac={a["name"] for a in positive_heavy(c,co) if not a["altloc"]}
+        if h.name!=c.name or not ah or not ah<=ac:
+            return None
+        hx,cx=ca(h,ho),ca(c,co)
+        if hx is not None and cx is not None:
+            holo_ca.append(hx)
+            candidate_ca.append(cx)
+        witness.append([i,j])
+    if len(holo_ca)<4:
+        return None
+    h,c=np.asarray(holo_ca),np.asarray(candidate_ca)
+    if min(np.linalg.matrix_rank(a-a.mean(axis=0)) for a in (h,c))<2:
+        return None
+    rot,trans,rms=align_coordinates(h,c)
+    if rms>1.5 or max(np.linalg.norm(h@rot+trans-c,axis=1))>2:
+        return None
+    return comparison | {"status":"DEPOSITED_VARIANT_WITH_OBSERVED_SITE_SUPPORT","variant_accession":ref,
+                         "support_pairs":witness,"local_support_ca_rmsd_A":round(rms,4),
+                         "scope":"specified_observable_structure_site_not_functional_equivalence"}
+
+
 def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_site=False,
-                     review_peripheral_nonpolymer=False):
+                     review_peripheral_nonpolymer=False, review_peripheral_context=False, review_site_variants=False):
     rule = COORDINATE_SITE_RULE if coordinate_site else RULE
     if evidence['status'] != 'SOURCE_AND_ENTITY_READ':
         technical = evidence['status'] not in {'SOURCE_ENTITY_NOT_RESOLVED', 'SOURCE_REVISION_CONFLICT_REQUIRES_REVIEW'}
@@ -795,7 +918,8 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
     for entity in evidence.get('entities', []):
         obs_rows = entity.get('assembly_observations', [])
         for obs in obs_rows:
-            if coordinate_site and evidence.get('candidate_sifts_error') and not entity.get('common_uniprot'):
+            if (coordinate_site and evidence.get('candidate_sifts_error') and not entity.get('common_uniprot')
+                    and 'deposited_identity_proof' not in obs):
                 obs['decision'] = {'status': 'TECHNICAL_GAP', 'reasons': ['CANDIDATE_MAPPING_FETCH_FAILED'],
                                    'site_observation': {'status': 'UNAVAILABLE'}, 'delivery_eligible': False}
                 observations.append(obs)
@@ -844,7 +968,13 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             if missing:
                 reasons.append('MAPPED_SITE_NOT_FULLY_OBSERVED')
             if facts['construct_comparison']['status'] == 'UNRESOLVED':
-                reasons.append('CONSTRUCT_DIFF_REQUIRES_REVIEW')
+                reconsider = (compare_deposited_site_variant(holo,hblock,block,hs,structure,entity,obs,facts['construct_comparison'])
+                              if review_site_variants and identity and complete_target and not missing
+                              and experimental['method']=='X-RAY DIFFRACTION' and len(structure)==len(hs)==1 else None)
+                if reconsider is None:
+                    reasons.append('CONSTRUCT_DIFF_REQUIRES_REVIEW')
+                else:
+                    facts['construct_comparison'] = reconsider
             has_altlocs = target_alt or facts['candidate_site_altloc_positions'] or facts['holo_site_altloc_positions']
             # The union of measured conformations can establish absence of nearby components.
             # A real contact with alternate positions needs assessment in compatible conformations.
@@ -878,7 +1008,43 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
                 if peripheral:
                     facts['noncompetitive_companions'].extend(peripheral)
                     facts['unresolved_nonwater_contacts'] = []
-                    reasons.clear()
+                    reasons.remove('NONWATER_CONTACT_IN_MAPPED_SITE')
+            elif (review_peripheral_nonpolymer and not has_altlocs and identity_basis == 'SIFTS_CHAIN'
+                    and set(reasons) == {'CONSTRUCT_DIFF_REQUIRES_REVIEW', 'NONWATER_CONTACT_IN_MAPPED_SITE'}):
+                accession, = entity['common_uniprot']
+                anchored = corroborated_site_mapping(holo, hblock, block, obs, accession)
+                if anchored:
+                    measured = peripheral_nonpolymer_evidence(hs, structure, hgeom, obs, facts, block,
+                                                              residue_mapping=anchored)
+                    if measured:
+                        # This only resolves the assembly measurement. Construct comparability and
+                        # independent crystal-neighborhood clearance are still required for use.
+                        facts['peripheral_component_diagnostics'] = {
+                            'scope': 'assembly_projection_only_construct_unresolved',
+                            'accession': accession, 'components': measured,
+                        }
+            if (review_peripheral_context and 'NONWATER_CONTACT_IN_MAPPED_SITE' in reasons
+                    and not has_altlocs and identity and complete_target and not missing
+                    and len(hs) == len(structure) == 1 and experimental['method'] == 'X-RAY DIFFRACTION'
+                    and not facts['covalent_site_links'] and not modified_site):
+                sequence = entity['sequence_alignment']
+                anchored = None
+                if trace := sequence.get('native_end_evidence'):
+                    first, last = sequence['native_ranges']['shared_holo']
+                    anchored = {q: q + trace['offset'] for q in range(first, last+1)}
+                elif identity_basis == 'SIFTS_CHAIN':
+                    accession, = entity['common_uniprot']
+                    anchored = corroborated_site_mapping(holo, hblock, block, obs, accession) or None
+                measured = peripheral_nonpolymer_evidence(
+                    hs, structure, hgeom, obs, facts, block, residue_mapping=anchored,
+                    verify_steric_surfaces=True)
+                if measured:
+                    cleared = {component_key(row) for row in measured}
+                    facts['noncompetitive_companions'].extend(measured)
+                    facts['unresolved_nonwater_contacts'] = [
+                        row for row in facts['unresolved_nonwater_contacts'] if component_key(row) not in cleared]
+                    if not facts['unresolved_nonwater_contacts']:
+                        reasons.remove('NONWATER_CONTACT_IN_MAPPED_SITE')
             site_status = ('OCCUPIED' if facts['occupied_subsites'] else
                            'INCOMPLETE' if missing or not complete_target else
                             'UNRESOLVED' if (not identity or altloc_pending
