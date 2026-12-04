@@ -761,8 +761,8 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
         and not scope["scope_readback_issues"] and view[7]["complete"])
     scope_role = "SEALED_HOLO_ROLE" if role["role"]=="PASS" else "REVIEWED_EXACT_TARGET_INSTANCE" if supplied_role else (
         "INDEPENDENT_COMPLETE_TARGET_WITH_OBSERVED_CONTACTS" if role["role"]=="REVIEW" and signed_complete else "UNRESOLVED")
-    if scope_role=="UNRESOLVED":
-        view=(*view[:6],view[6]+["HOLO_ROLE_UNRESOLVED"],view[7])
+    if role['role'] not in ('PASS','REVIEW'):
+        view=(*view[:6],view[6]+['HOLO_ROLE_OUTSIDE_SCOPE'],view[7])
     path,digest,_,version=pin["source"]
     if version!=pin.get("revision") or (pin.get("expected_sha256") and pin["expected_sha256"]!=digest):
         raise ValueError("resolved original differs from frozen source identity")
@@ -851,6 +851,7 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
     # Do not merge assignments sharing one anchor, or place one copy into multiple necessary sides.
     return dict(status="PASS" if candidates else "REVIEW",system_id=sid,pdb=pdb,
                  target_members=view[2],target_scope=view[7],holo_scope_reasons=view[6],holo_role_basis=scope_role,
+                 holo_ligand_role=role['role'],
                  candidate_source={"path":path,"sha256":digest,"revision":version},
                  candidate_copies=candidates,assemblies=reports,policy=SCOPE,
                  **({"observed_target_evidence": {"scope": observed[1], "observations": partial_results}}
@@ -1064,7 +1065,7 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg):
         records.append(dict(ref,system_id=sid,candidate=pdb,apo_original=source,
             apo_observation=obs,apo_assembly=done[item["assembly"]],mapped_site=final["measurement"]["site_rows"],
             scope=SCOPE,holo_target_members=measured["target_members"],complete_target_scope=measured["target_scope"],
-            role_evidence={"basis":measured["holo_role_basis"]},
+            role_evidence={"basis":measured["holo_role_basis"]}, holo_ligand_role=measured['holo_ligand_role'],
             **({"construct_comparison":final["measurement"]["construct_evidence"]} if
                 "construct_evidence" in final["measurement"] else {}),
             **({"fallback_chain_identity_proof":final["measurement"]["fallback_chain_identity_proof"]}

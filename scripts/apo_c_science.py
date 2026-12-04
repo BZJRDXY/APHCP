@@ -38,6 +38,11 @@ def bind_reviewed_holo_role(holo, review):
     return {'status': 'REVIEWED_FIXED_INSTANCE', 'evidence': review}
 
 
+def coordinate_role_annotation(holo):
+    return {'status': 'CATALOG_ANNOTATION', 'historic_role': holo.get('role'),
+            'evidence': holo.get('role_evidence')}
+
+
 def deposited_target_role(holo, block, structure):
     historic = holo.get('role')
     if historic == 'PASS':
@@ -898,7 +903,7 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
     hblock, hs, _, _, _ = prepared
     block = gemmi.cif.read(evidence['candidate_source']['path']).sole_block()
     structure = gemmi.make_structure_from_block(block)
-    binding_role = deposited_target_role(holo, hblock, hs)
+    binding_role = coordinate_role_annotation(holo) if coordinate_site else deposited_target_role(holo, hblock, hs)
     experimental = experiment_record(block, holo['target_members'], hblock, binding_role)
     experimental.update(fixed_revision=evidence['candidate_source']['revision'],
                         source_sha256=evidence['candidate_source']['sha256'])
@@ -963,9 +968,11 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
                 reasons.append('IDENTITY_NOT_RESOLVED_FOR_CHAIN')
             if not complete_target:
                 reasons.append('HOLO_TARGET_PARTIAL_OR_COMPLEX')
-            if binding_role['status'] == 'UNRESOLVED' or not all(holo.get('qc', {}).get(k) == 'PASS' for k in
+            if holo.get('role') not in ('PASS', 'REVIEW'):
+                reasons.append('HOLO_ROLE_OUTSIDE_SCOPE')
+            if not all(holo.get('qc', {}).get(k) == 'PASS' for k in
                     ('coordinate_identity', 'experimental_fidelity', 'topology', 'partner_scope_qc')):
-                reasons.append('HOLO_ROLE_OR_SCOPE_QC_PENDING')
+                reasons.append('HOLO_SCOPE_QC_PENDING')
             if missing:
                 reasons.append('MAPPED_SITE_NOT_FULLY_OBSERVED')
             if facts['construct_comparison']['status'] == 'UNRESOLVED':

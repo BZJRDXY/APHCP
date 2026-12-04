@@ -637,7 +637,8 @@ def deliver_observations(case, holo, prepared, candidates, directory, *, holo_re
                 raise ValueError('delivered Apo assembly differs from readback')
         for obs, same_entity in accepted:
             deliveries.append({
-                'system_id': case['id'], 'candidate': row['pdb'], 'role_evidence': scientific['holo_target_role'],
+                'system_id': case['id'], 'candidate': row['pdb'], 'holo_ligand_role': holo['role'],
+                'role_evidence': scientific['holo_target_role'],
                 **(holo_reference if holo_reference is not None else {
                     'holo_identity': holo['identity'], 'holo_original': holo['source'], 'holo_assembly': holo_asset}),
                 'apo_original': evidence['candidate_source'], 'apo_assembly': assemblies[obs['assembly']],

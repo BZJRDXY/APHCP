@@ -104,7 +104,7 @@ def history_pdbs(roots, indices, frozen_history=None):
 
 
 def metadata_status(row, status, uri):
-    if status != "REGISTERED" or not uri:
+    if status not in ('REGISTERED','REVIEW') or not uri:
         return "latest_holo_not_registered"
     identity, kind = row["identity"], row["type"]
     if len(identity["binding_instances"]) != 1:
@@ -115,8 +115,8 @@ def metadata_status(row, status, uri):
         return "incomplete_partner_metadata"
     if identity["model_scope"] != [1]:
         return "model_scope"
-    if row.get("role") != "PASS":
-        return "holo_role_not_pass"
+    if row.get('role') not in ('PASS','REVIEW'):
+        return 'holo_role_outside_scope'
     if any((row.get("qc") or {}).get(field) != "PASS" for field in QC):
         return "holo_qc_not_pass"
     original = (row.get("files") or {}).get("source_mmcif") or {}
@@ -244,15 +244,16 @@ def main():
         ranking="ascending SHA256(seed|natural-draw|System), then ascending SHA256(seed|dispatch-order|System)",
         metadata_only=True,planned=1000,smoke_prefix=3,
         base_freeze_sha256=sha(args.base_freeze) if base else None))
+    reuse_frame = base and base.get('role_policy') == 'catalog_annotation_v1'
     rows, reasons, states=(historical_reframe(args.base_freeze,base,past,root)
-                          if base else frame(catalog,past,root))
+                          if reuse_frame else frame(catalog,past,root))
     def order(group, row):
         return hashlib.sha256(f"{args.seed}|{group}|{row['id']}".encode()).hexdigest(),row["id"]
     draw=sorted(sorted(rows,key=lambda row:order("natural-draw",row))[:1000],
                 key=lambda row:order("dispatch-order",row))
     if len(draw)!=1000:
         raise ValueError("fewer than 1000 eligible distinct Holo sites")
-    if base:
+    if reuse_frame:
         draw=materialize_draw(catalog,draw)
     for i in range(10):
         durable_json(root/f"natural_{i+1:02d}.json",draw[i*100:(i+1)*100])
@@ -260,7 +261,7 @@ def main():
     catalog_stat=catalog.stat()
     names=("selection_policy.json","history.json","mother_table.jsonl","smoke.json",
            *(f"natural_{i+1:02d}.json" for i in range(10)))
-    summary=dict(catalog=str(catalog),catalog_size_bytes=catalog_stat.st_size,
+    summary=dict(catalog=str(catalog),catalog_size_bytes=catalog_stat.st_size,role_policy='catalog_annotation_v1',
         catalog_mtime_ns=catalog_stat.st_mtime_ns,seed=args.seed,
         unique_systems=sum(reasons.values()), metadata_routes=dict(reasons), observed_row_counts=dict(states),
         exclusion_pdbs=len(past), sample_pdbs=len({r["pdb"] for r in draw}), first100_pdbs=len({r["pdb"] for r in draw[:100]}),

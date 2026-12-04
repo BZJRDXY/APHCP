@@ -52,7 +52,7 @@ def route(case, db, roles, scopes):
     row = db.execute("SELECT pdb_id,status,output_uri,error_message FROM run_item WHERE object_id=? "
                      "AND stage='STRUCTURE_OBSERVATION' ORDER BY updated_at DESC,run_id DESC LIMIT 1", (sid,)).fetchone()
     if not row or not row[2]:
-        return 'deferred', ['current_catalog_observation_unavailable']
+        return 'deferred', ['current_catalog_observation_unavailable'], None
     record = json.loads(row[3])
     src = record['files']['source_mmcif']
     require((case['pdb'], case['system_uri'], identity, case['source_uri'], identity['source_sha256'], case['qc']) ==
@@ -82,8 +82,6 @@ def route(case, db, roles, scopes):
     else:
         branch = 'deferred'
         reasons.append('target_type_or_members_outside_validated_scope')
-    if branch == 'complex' and record.get('role') == 'REVIEW' and sid not in scopes and sid not in roles:
-        reasons.append('holo_target_role_unresolved')
     if sid in roles:
         require(re.fullmatch('[a-f0-9]{64}',roles[sid].get('review_source_sha256','')), 'missing role evidence fingerprint')
     if branch == 'complex' and not reasons:
@@ -96,8 +94,8 @@ def route(case, db, roles, scopes):
             if [gemmi.cif.as_string(x) for x in block.find_values('_exptl.method')] != ['X-RAY DIFFRACTION']:
                 reasons.append('experiment_method')
         except (ValueError, OSError, RuntimeError) as error:
-            return 'deferred', ['technical_fixed_holo_evidence_unreadable',str(error)]
-    return ('deferred', reasons) if reasons else (branch, [])
+            return 'deferred', ['technical_fixed_holo_evidence_unreadable',str(error)], record.get('role')
+    return ('deferred' if reasons else branch), reasons, record.get('role')
 
 
 def invoke(python, script, *args):
@@ -146,8 +144,6 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
             row = read_json(path)
             measurements[pdb] = row['status']
             blockers.update(row.get('holo_scope_reasons', []))
-            if row.get('holo_role_basis') == 'UNRESOLVED':
-                blockers.add('HOLO_ROLE_UNRESOLVED')
             evidence_types = [k for k in ('observed_target_evidence','construct_footprint_evidence') if row.get(k)]
             if evidence_types:
                 limited[pdb] = dict(screen_sha256=sha(path), evidence_fields=evidence_types)
@@ -192,8 +188,8 @@ def batch(root, freeze, name):
     routes = {}
     with closing(open_catalog(catalog)) as db:
         for case in cases:
-            branch, reasons = route(case, db, roles, scopes)
-            routes[case['id']] = dict(branch=branch, reasons=reasons)
+            branch, reasons, role = route(case, db, roles, scopes)
+            routes[case['id']] = dict(branch=branch, reasons=reasons, holo_ligand_role=role)
     fixed(root / 'mixed_routes.json', routes)
     groups = {key:[c for c in cases if routes[c['id']]['branch'] == key] for key in BRANCHES}
     counts = {k:len(v) for k,v in groups.items()}
@@ -264,6 +260,7 @@ def combine(root, routes, scorer_sha):
             outcomes[sid] = admissions[sid]
             by_site[sid] = dict(technical={},measurements={})
     require(set(outcomes)==set(routes)==set(admissions)==set(by_site),'incomplete mixed site ledger')
+    outcomes = {sid:dict(value, holo_ligand_role=routes[sid]['holo_ligand_role']) for sid,value in outcomes.items()}
     fixed(root/'holo_admission.json', dict(sites=admissions))
     fixed(root/'discovery_outcomes.json',outcomes)
     fixed(root/'dispatch_consumer_index.json',current_index(root,current_decisions(root,required=True)))

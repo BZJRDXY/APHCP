@@ -292,9 +292,9 @@ def ordinary_admission(case, catalog, review):
         reasons.append("multiple_deposited_models")
     qc = ("coordinate_identity", "experimental_fidelity", "topology", "partner_scope_qc")
     reasons.extend("qc_" + key for key in qc if holo["qc"].get(key) != "PASS")
-    role = science.deposited_target_role(holo, block, structure)
-    if role["status"] == "UNRESOLVED":
-        reasons.append("holo_target_role_unresolved")
+    role = science.coordinate_role_annotation(holo)
+    if holo.get('role') not in ('PASS', 'REVIEW'):
+        reasons.append('holo_role_outside_scope')
     for member in holo["target_members"]:
         atoms = member["observed_heavy_atoms"]
         if any(a["altloc"] for a in atoms) and not science.complete_altlocs(
@@ -303,7 +303,8 @@ def ordinary_admission(case, catalog, review):
             break
     status = "HOLO_SCIENCE_DEFERRED" if reasons else "READY_FOR_DISCOVERY"
     return (holo, prepared) if not reasons else None, dict(base, status=status, reasons=reasons,
-        role_status=role["status"], review_status=holo.get("reviewed_holo_role", {}).get("status"), methods=methods)
+        role_status=role['status'], holo_ligand_role=role['historic_role'],
+        review_status=holo.get("reviewed_holo_role", {}).get("status"), methods=methods)
 
 
 def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=False,

@@ -379,6 +379,7 @@ def release(run, feedback, expected_sha, previous=None):
                         discovery=discovery["status"],
                         budget_omitted=discovery.get("budget_omitted", len(discovery.get("candidate_budget_omitted", []))),
                         **({"route": routes[sid]["branch"]} if routes else {}),
+                        **({'holo_ligand_role':site['holo_ligand_role']} if 'holo_ligand_role' in site else {}),
                         technical_relations=len(by_site["technical"]),
                         program_measurements=len(by_site["measurements"]),
                         qualified_pairs=site["qualified_pairs"],

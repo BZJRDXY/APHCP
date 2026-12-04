@@ -423,8 +423,9 @@ def live_index(root, *, require_independent=False):
 
 def current_index(root, decisions, *, require_independent=False):
     """Rebuild at the explicitly supplied version. Normal use resolves live_index first."""
-    sites = {sid: {"system_id": sid, "first": None, "qualified_pairs": 0, "qualified_copies": 0}
-             for sid in read_json(root / "discovery_outcomes.json")}
+    sites = {sid: {"system_id": sid, "first": None, "qualified_pairs": 0, "qualified_copies": 0,
+                   **({'holo_ligand_role': data['holo_ligand_role']} if 'holo_ligand_role' in data else {})}
+             for sid,data in read_json(root / "discovery_outcomes.json").items()}
     for path in sorted(root.glob("by_site/*/deliveries/*.verified.json")):
         content = path.read_bytes()
         raw = json.loads(content)
@@ -433,6 +434,9 @@ def current_index(root, decisions, *, require_independent=False):
         receipt = (decisions.independently_reviewed_receipt(raw, hashlib.sha256(content).hexdigest())
                    if require_independent else decisions.receipt(raw))
         row = sites[raw["system_id"]]
+        if 'holo_ligand_role' in row and any(r.get('holo_ligand_role') != row['holo_ligand_role']
+                                             for r in receipt['records']):
+            raise ValueError('copy role annotation differs from the frozen Holo catalog')
         for record in receipt["use_observations"]:
             decision = record["empty_site_use"]
             if decision["status"] != "ELIGIBLE":
