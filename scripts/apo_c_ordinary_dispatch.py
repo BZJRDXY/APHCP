@@ -11,7 +11,7 @@ import time
 from apo_c_complete_discovery import revision_records
 from apo_c_complete_online import log_metadata_traffic, metadata_cost
 from apo_c_coordinate_screen import run_screen
-from apo_c_discovery_routes import ordinary_admission, ordinary_route
+from apo_c_discovery_routes import holo_role_reviews, ordinary_admission, ordinary_route
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_run import site_name, site_path, writer_lock
 from apo_c_use_decisions import controlled_locator, current_decisions, live_index
@@ -49,10 +49,17 @@ def register(args, root):
         fetch_deadline=args.fetch_seconds, candidate_limit=args.candidate_limit,
         coordinate_revisions=args.coordinate_revisions, discovery_s=args.discovery_seconds,
         dispatch_s=args.dispatch_seconds)
+    review_path=getattr(args,'role_review',None)
+    inputs=INPUTS
+    role_config={}
+    if review_path is not None:
+        role_config['holo_role_review_sha256']=sha(review_path)
+        registration.update(role_config)
+        inputs=(*INPUTS,'holo_role_review.json')
     path=root/"dispatch_registration.json"
     if path.is_file():
         stored=read_json(path)
-        if stored["configuration"]!=registration or stored["inputs"]!=seal_files(root,INPUTS):
+        if stored["configuration"]!=registration or stored["inputs"]!=seal_files(root,inputs):
             raise ValueError("frozen dispatch registration changed")
         return registration,stored["started_epoch"]
     started=time.time()
@@ -60,11 +67,13 @@ def register(args, root):
     for dest,source in (("samples.json",roster),("use_decisions.json",args.policy)):
         shutil.copyfile(source,root/dest)
     decision=read_json(root/"use_decisions.json")
+    if review_path is not None:
+        shutil.copyfile(review_path,root/'holo_role_review.json')
     durable_json(root/"run.json",dict(catalog=str(catalog), component_route="cofactor",
         route_complete_nearby_copies=True, review_native_ends=True, review_peripheral_context=True,
         review_deep_overlap=True, review_site_variants=True,
-        use_decisions=dict(version=decision["version"],sha256=sha(root/"use_decisions.json"))))
-    durable_json(path,dict(configuration=registration, inputs=seal_files(root,INPUTS), started_epoch=started,
+        use_decisions=dict(version=decision["version"],sha256=sha(root/"use_decisions.json")),**role_config))
+    durable_json(path,dict(configuration=registration, inputs=seal_files(root,inputs), started_epoch=started,
                            started_utc=now()))
     return registration,started
 
@@ -80,9 +89,10 @@ def discover(root, cfg, until):
     if len({c["id"] for c in samples})!=len(samples):
         raise ValueError("repeated Holo System in natural roster")
     stop=lambda:time.time()>=until
+    reviews=holo_role_reviews(root,read_json(root/'run.json'))
 
     def inspect(case):
-        prechecked, admission=ordinary_admission(case,cfg["catalog"],None)
+        prechecked, admission=ordinary_admission(case,cfg["catalog"],reviews.get(case['id']))
         if admission["status"]!="READY_FOR_DISCOVERY":
             return admission,None,{"status":admission["status"],"reasons":admission["reasons"]}
         if stop():
@@ -127,7 +137,7 @@ def discover(root, cfg, until):
     artifacts=dict(
         sample=rows,metadata=metadata,sources=pins,discovery_outcomes=outcomes,
         holo_admission=dict(catalog=cfg["catalog"],inputs_sha256=sha(root/"samples.json"),
-                            role_reviews_sha256=None,sites=admissions))
+                            role_reviews_sha256=cfg.get('holo_role_review_sha256'),sites=admissions))
     for name,value in artifacts.items():
         durable_json(root/(name+".json"),value)
     durable_json(seal,dict(files=seal_files(root,(*DISCOVERY,*paths)), metadata=metadata_cost(root),
@@ -185,6 +195,7 @@ def main():
     parser.add_argument("--freeze",type=Path,required=True)
     parser.add_argument("--batch",required=True)
     parser.add_argument("--policy",type=Path,required=True)
+    parser.add_argument("--role-review",type=Path)
     parser.add_argument("--shared-pool",type=Path,required=True)
     parser.add_argument("--cache-runs",type=Path,required=True)
     parser.add_argument("--cache-before",type=float,required=True)

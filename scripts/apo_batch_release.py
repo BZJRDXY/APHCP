@@ -52,6 +52,7 @@ def freeze(source, catalog, target):
 
         with (
             closing(sqlite3.connect(Path(temp) / "ids.sqlite")) as db,
+            closing(sqlite3.connect(catalog.resolve().as_uri() + '?mode=ro', uri=True)) as registry,
             source.open("rb") as stream,
         ):
             db.execute("CREATE TABLE sites(id TEXT PRIMARY KEY)")
@@ -60,7 +61,15 @@ def freeze(source, catalog, target):
                 source_digest.update(line)
                 if not line.strip():
                     continue
-                row = json.loads(line)
+                row = json.loads(line) if not line.strip().startswith(b'holo:') else line.decode().strip()
+                if isinstance(row, str) or (isinstance(row, dict) and set(row) in ({'id'}, {'system_id'})):
+                    sid = row if isinstance(row, str) else next(iter(row.values()))
+                    found = registry.execute("SELECT pdb_id,status,output_uri,error_message FROM run_item WHERE object_id=? "
+                        "AND stage='STRUCTURE_OBSERVATION' ORDER BY updated_at DESC,run_id DESC LIMIT 1", (sid,)).fetchone()
+                    require(found and found[2], f'System lacks a current observation at line {number}: {sid}')
+                    record = json.loads(found[3])
+                    row = dict(id=sid, pdb=found[0], holo_status=found[1], system_uri=found[2], qc=record['qc'],
+                               source_uri=record['files']['source_mmcif']['path'], identity=record['identity'])
                 sid = row["id"]
                 require(
                     isinstance(sid, str)
@@ -79,6 +88,8 @@ def freeze(source, catalog, target):
             if pending:
                 flush()
         require(bool(files), "empty roster")
+        after = catalog.stat()
+        require((info.st_size,info.st_mtime_ns)==(after.st_size,after.st_mtime_ns), 'catalog changed during freeze')
         durable_json(
             stage / "freeze.json",
             dict(
@@ -335,6 +346,7 @@ def release(run, feedback, expected_sha, previous=None):
                     )
             close = read_json(run / "dispatch_closeout.json")
             admissions = read_json(run / "holo_admission.json")["sites"]
+            routes = read_json(run / "mixed_routes.json") if "mixed_routes.json" in close["files"] else {}
             ledger = []
             for site in index["sites"]:
                 sid = site["system_id"]
@@ -351,7 +363,7 @@ def release(run, feedback, expected_sha, previous=None):
                     else "TECHNICAL_CONTINUATION"
                     if by_site["technical"]
                     else "CANDIDATE_BUDGET"
-                    if discovery.get("candidate_budget_omitted")
+                    if discovery.get("candidate_budget_omitted") or discovery.get("budget_omitted")
                     else discovery["status"]
                     if not by_site["measurements"]
                     else "NO_QUALIFIED_MEASURED_COPY"
@@ -362,10 +374,11 @@ def release(run, feedback, expected_sha, previous=None):
                         state=state,
                         admission=admission["status"],
                         scope_reasons=admission["reasons"],
+                        **({"measured_holo_blockers":by_site.get('holo_blockers', []),
+                            "limited_evidence":by_site.get('limited_evidence', {})} if routes else {}),
                         discovery=discovery["status"],
-                        budget_omitted=len(
-                            discovery.get("candidate_budget_omitted", [])
-                        ),
+                        budget_omitted=discovery.get("budget_omitted", len(discovery.get("candidate_budget_omitted", []))),
+                        **({"route": routes[sid]["branch"]} if routes else {}),
                         technical_relations=len(by_site["technical"]),
                         program_measurements=len(by_site["measurements"]),
                         qualified_pairs=site["qualified_pairs"],

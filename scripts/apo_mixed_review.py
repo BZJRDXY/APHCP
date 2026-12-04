@@ -1,0 +1,285 @@
+"""Review sealed complete-site Apo deliveries for the common batch release."""
+import argparse
+import ast
+from collections import Counter, defaultdict
+from functools import lru_cache
+import hashlib
+import json
+from pathlib import Path
+import re
+import time
+from types import ModuleType
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from apo_batch_release import require, sealed
+from apo_c_complete_site import SCOPE
+from apo_c_pilot import read_json, sha
+from apo_c_site_run import site_path
+from apo_c_use_decisions import current_decisions, readback_pending
+from holo_archive_runtime import durable_json
+
+
+MEASUREMENT_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError,
+                      ArithmeticError, RuntimeError, AssertionError)
+
+# Only these reviewed versions are compatible. The original batch scripts
+# have module-level enrollment code, so load their scientific functions only.
+SCORER_FILES = {
+    "full1471_20261203_v1/score_released_batch1471.py":
+        "6d0ac5cf40014b05a5805fd158f0c6a934958967eeaaedf82715d4cbf5c67a98",
+    "full1471_20261203_v1/fixed_revision_scope_patch.py":
+        "e16ac856e9fe324015198c8257f0b5269a5e0bb1da129397e0c6695da249d398",
+    "training_fixed_review_v2.py":
+        "a0bc6b5d67185e6cb545910d8bcc6fa93e8dc89e237cbba8c7011a318fc56710",
+    "diagnostic152_complex52_20261203_v1/score_online12_migration.py":
+        "0a7f038e6f6b13b72380043d4ef26db1bf28fa947763e61fbe56f363630a2de4",
+    "diagnostic152_complex52_20261203_v1/score_complex52_v1.py":
+        "70836d49c635e17621f8ea1ffae66d903cddc035b5774adae763ae397321c7c5",
+    "diagnostic152_complex52_20261203_v1/certify_complex52_inputs.py":
+        "9ae53664d23c6a1656453f8dcdc73fad7218e1c35e496b549b9d1c94437715e0",
+    "diagnostic152_complex52_20261203_v1/score_complex_followup812.py":
+        "7f9eefa5fc16bf0a7fb7ec563ad17ab2671b1033e7db8ffa0ce57db8ae6bb81e",
+}
+
+
+def bound_source(path, expected):
+    text = path.read_bytes()
+    require(hashlib.sha256(text).hexdigest() == expected,
+            f"complex scorer source fingerprint differs: {path.name}")
+    return text
+
+
+def definitions(source, path, names):
+    functions = {node.name: node for node in ast.parse(source, filename=path).body
+                 if isinstance(node, ast.FunctionDef) and node.name in names}
+    require(functions.keys() == set(names), f"complex scorer function is missing: {path}")
+    return functions
+
+
+def load_definitions(sources, path, names, namespace):
+    nodes = definitions(sources[path], path, names)
+    exec(compile(ast.Module(body=list(nodes.values()), type_ignores=[]), path, "exec"), namespace)
+    return namespace
+
+
+def legacy_qualification(sources, path, namespace):
+    """Apply the existing reviewer's literal qualification edits to its function."""
+    legacy = "diagnostic152_complex52_20261203_v1/score_complex52_v1.py"
+    boot = definitions(sources[legacy], legacy, {"boot_scope"})["boot_scope"]
+    cert = sources[path].decode()
+    fn = definitions(cert, path, {"qualification"})["qualification"]
+    code = ast.get_source_segment(cert, fn)
+    for line in boot.body:
+        value = line.value if isinstance(line, ast.Assign) else None
+        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "replace"):
+            before, after = (ast.literal_eval(arg) for arg in value.args)
+            require(code.count(before) == 1, "complex qualification patch anchor changed")
+            code = code.replace(before, after)
+    exec(compile(code, path, "exec"), namespace)
+
+
+def load_scorer(scorer_path, expected):
+    entry = "full1471_20261203_v1/score_released_batch1471.py"
+    require(scorer_path.name == Path(entry).name and expected == SCORER_FILES[entry],
+            "unsupported complex scorer version")
+    root = scorer_path.parent.parent
+    sources = {key: bound_source(scorer_path if key == entry else root / key, fingerprint)
+               for key, fingerprint in SCORER_FILES.items()}
+    engine = ModuleType("aphcp_complex_review_structure")
+    structure = "training_fixed_review_v2.py"
+    exec(compile(sources[structure], structure, "exec"), vars(engine))
+    # The archived helper uses hashlib.file_digest, which was added in Python
+    # 3.11. Reuse the equivalent project SHA reader on the project runtime.
+    engine.sha = lambda path: sha(Path(path))
+    load_definitions(sources, "full1471_20261203_v1/fixed_revision_scope_patch.py",
+                     {"install"}, {})["install"](engine)
+    namespace = vars(engine).copy()
+    namespace.update(Counter=Counter, defaultdict=defaultdict, lru_cache=lru_cache, re=re)
+    package = "diagnostic152_complex52_20261203_v1/"
+    cert = package + "certify_complex52_inputs.py"
+    load_definitions(sources, cert, {"soft", "topo", "gid"}, namespace)
+    legacy_qualification(sources, cert, namespace)
+    load_definitions(sources, package + "score_complex52_v1.py", {"inverse"}, namespace)
+    online = package + "score_online12_migration.py"
+    load_definitions(sources, online, {"pair_tax", "rawpoly", "scope_topology", "eval_receipt"}, namespace)
+    namespace["_original_pair_tax"] = namespace["pair_tax"]
+    load_definitions(sources, entry, {"_fixed_taxonomic_lineage"}, namespace)
+    namespace["pair_tax"] = namespace["_fixed_taxonomic_lineage"]
+    followup = package + "score_complex_followup812.py"
+    load_definitions(sources, followup, {"asset_index", "assent", "checked"}, namespace)
+    risk = definitions(sources[followup], followup, {"risk_and_fit"})["risk_and_fit"]
+    # Its function-local import would bypass the fingerprinted, patched module.
+    risk.body = [line for line in risk.body if not isinstance(line, ast.ImportFrom)]
+    exec(compile(ast.Module(body=[risk], type_ignores=[]), followup, "exec"), namespace)
+    namespace["qual"] = namespace["qualification"]
+    return namespace
+
+
+def holo_context(sample, science):
+    identity = sample["identity"]
+    key = (sample["source_uri"], identity["source_sha256"], identity["revision"], identity["pdb_id"])
+    fixed = science["original"](*key)
+    models = identity["model_scope"]
+    require(len(models) == 1 and len(fixed[1]) == 1 and fixed[1][0].num == models[0],
+            "Holo model differs from the frozen complete scope")
+    require(fixed[2] == {"X-RAY DIFFRACTION"}, "Holo method lacks complete-use validation")
+    units = science["units"](*key, str(identity["assembly"]), models[0])
+    atoms, members, _, _ = science["targets_from"](identity, units)
+    required = [entry[0] for entry in identity["binding_instances"]]
+    require(required and len(required) == len(set(required)), "ambiguous required Holo receptor")
+    contacts = {}
+    tree = cKDTree(np.asarray([atom[1] for atom in atoms]))
+    target_copies = {member[0] for member in members}
+    for copy, (operator, residues) in units.items():
+        if copy in target_copies:
+            continue
+        observed = set()
+        for _, residue in residues:
+            if residue.label_seq is None or residue.entity_id not in fixed[3]:
+                continue
+            xyz = [atom[1] for atom in science["res_coords"](operator, residue)]
+            if xyz and min(tree.query(xyz)[0]) <= 4:
+                observed.add(residue.label_seq)
+        if observed:
+            contacts[copy] = sorted(observed)
+    links, external, issues = science["topo"](identity, fixed, units, members)
+    if set(required) != contacts.keys():
+        issues.append("required_holo_receptor_contact_scope_differs")
+    if external:
+        issues.append("external_target_connection_requires_independent_scope")
+    subject = {"identity": identity, "proof": {"holo_required_copies": required}}
+    card = {"within_target_connections": links}
+    return subject, (None, card, None, (key, fixed, units, atoms, contacts)), issues
+
+
+def assess_copy(record, raw, science, context):
+    if record.get("scope") != SCOPE or not record.get("complete_target_scope", {}).get("complete"):
+        return {"status": "hold_independent_review", "reason": "complete_target_scope_not_supported"}
+    observation = record["apo_observation"]
+    assignment = observation["required_chain_assignment"]
+    subject, reconstructed, issues = context
+    receptors = set(subject["proof"]["holo_required_copies"])
+    require(len(assignment) == len(receptors)
+            and {a for a, _ in assignment} == receptors
+            and len({b for _, b in assignment}) == len(receptors)
+            and observation["instance"] in {b for _, b in assignment},
+            "invalid complete receptor assignment")
+    original = record["apo_original"]
+    apo = science["original"](original["path"], original["sha256"], original["revision"], record["candidate"])
+    if apo[2] != {"X-RAY DIFFRACTION"} or len(apo[1]) != 1:
+        return {"status": "hold_independent_review", "reason": "candidate_method_or_model_requires_specialized_review"}
+    verdict = science["eval_receipt"](subject, reconstructed, record, record, raw)
+    status = verdict["status"]
+    if status == "confirmed_occupied":
+        return dict(verdict, status="wrong_competitive_occupancy", scorer_status=status)
+    if issues:
+        return dict(verdict, status="hold_independent_review", scorer_status=status,
+                    flags=sorted(set([*verdict.get("flags", ()), *issues])))
+    if status == "supported":
+        return dict(verdict, status="credible_structural_empty_site", scorer_status=status)
+    if status == "hold_independent_review":
+        return verdict
+    return dict(verdict, status="unresolved_independent_measurement", scorer_status=status,
+                reason="unrecognized complex scientific verdict")
+
+
+def review_complex(run, scorer_path, scorer_sha256, destination):
+    """Independently measure every eligible observation in a sealed complex dispatch."""
+    run, scorer_path, destination = Path(run).resolve(), Path(scorer_path).resolve(), Path(destination)
+    started = time.monotonic()
+    closeout = run / "dispatch_closeout.json"
+    dispatch_sha = sha(closeout)
+    samples, sites = sealed(run)
+    policy = current_decisions(run, required=True)
+    science = load_scorer(scorer_path, scorer_sha256)
+    records, inventory, pair_counts = [], Counter(), Counter()
+    selectors = set()
+    active_sid, context = None, None
+    # The dispatch seal must bind the exact eligible inventory used for review
+    # and release. Verify its generic, pathway-independent form as well.
+    require("dispatch_consumer_index.json" in read_json(closeout)["files"],
+            "dispatch seal does not bind the complex consumer index")
+
+    @lru_cache(maxsize=1024)
+    def fingerprint(path):
+        return sha(Path(path))
+
+    for path in sorted(run.glob("by_site/*/deliveries/*.verified.json")):
+        raw = read_json(path)
+        if readback_pending(path, raw):
+            continue
+        sid, candidate = raw["system_id"], raw["pdb"]
+        require(sid in samples and re.fullmatch(r"[A-Z0-9]{4}", candidate)
+                and path == site_path(run, sid) / "deliveries" / (candidate + ".verified.json"),
+                "complete receipt does not belong to its frozen Holo relation")
+        eligible = policy.receipt(raw)["records"]
+        if not eligible:
+            continue
+        screen = site_path(run, sid) / "screen" / candidate / "screen.json"
+        require(fingerprint(screen) == raw["screen_sha256"], "complete screen fingerprint differs")
+        sample = samples[sid]
+        pair_counts[sid] += 1
+        digest = fingerprint(path)
+        if sid != active_sid:
+            active_sid = sid
+            for name in ("original", "units", "crystal", "asset_index", "checked"):
+                science[name].cache_clear()
+            try:
+                context = holo_context(sample, science)
+            except MEASUREMENT_ERRORS as error:
+                context = error
+        for record in eligible:
+            require((record["system_id"], record["candidate"], record["holo_identity"], record["holo_original"])
+                    == (sid, candidate, sample["identity"], sample["source_uri"]), "complete record identity mismatch")
+            selector = dict(system_id=sid, candidate=candidate, copy=record["apo_observation"], pair_sha256=digest)
+            key = json.dumps(selector, sort_keys=True)
+            require(key not in selectors, "duplicate complete independent selector")
+            selectors.add(key)
+            try:
+                if isinstance(context, Exception):
+                    raise context
+                original = record["apo_original"]
+                assets = raw["file_sha256"]
+                require(fingerprint(original["path"]) == assets[original["path"]] == original["sha256"]
+                        and fingerprint(sample["source_uri"]) == assets[sample["source_uri"]]
+                        == sample["identity"]["source_sha256"], "complete original fingerprint differs")
+                for name in ("holo_system", "holo_source_mapping", "holo_assembly", "apo_assembly"):
+                    if item := record.get(name):
+                        require(fingerprint(item["path"]) == assets[item["path"]], f"complete asset differs: {name}")
+                verdict = assess_copy(record, raw, science, context)
+                require(isinstance(verdict.get("status"), str) and bool(verdict["status"]),
+                        "independent scorer returned no verdict")
+                verdict = json.loads(json.dumps(verdict, default=lambda v: v.item(), allow_nan=False))
+            except MEASUREMENT_ERRORS as error:
+                verdict = dict(status="unresolved_independent_measurement", reason=f"{type(error).__name__}: {error}")
+            records.append(dict(selector, verdict=verdict))
+            inventory[sid] += 1
+    require(all((inventory[sid], pair_counts[sid]) == (site["qualified_copies"], site["qualified_pairs"])
+                for sid, site in sites.items()), "complete copy inventory differs from the dispatch seal")
+    sealed(run)
+    require(sha(closeout) == dispatch_sha, "complete dispatch changed during review")
+    receipt = dict(schema=1, dispatch_sha256=dispatch_sha, scorer_sha256=scorer_sha256,
+                   scorer_dependencies_sha256=SCORER_FILES, records=records)
+    if destination.exists():
+        require(read_json(destination) == receipt, "choose a new complete independent review output")
+    else:
+        durable_json(destination, receipt)
+    return dict(review_sha256=sha(destination), copies=len(records),
+                review_seconds=round(time.monotonic() - started, 2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("scorer", type=Path)
+    parser.add_argument("scorer_sha256")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(review_complex(args.run, args.scorer, args.scorer_sha256, args.output), sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

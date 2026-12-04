@@ -18,10 +18,4 @@ if [[ $mode == consume ]]; then exec "${release[@]}" consume "$run"; fi
 [[ -x $APO_REVIEW_PYTHON && -f $APO_SCORER && $(sha256sum "$APO_SCORER" | cut -d' ' -f1) == "$APO_SCORER_SHA256" ]]
 if [[ $mode == check ]]; then exit 0; fi
 mkdir -p -- "$APO_RUNS"
-"$APO_PYTHON" -B "$code/scripts/apo_c_ordinary_dispatch.py" "$run" --freeze "$APO_FREEZE" --batch "$batch" \
-  --policy "$APO_POLICY" --shared-pool "$APO_POOL" --cache-runs "$APO_CACHE" --cache-before "$APO_CACHE_BEFORE" \
-  --workers 8 --fetch-workers 4 --candidate-limit 256 --coordinate-revisions "${APO_COLD_LIMIT:-128}" \
-  --attempts 2 --fetch-seconds 90 --discovery-seconds 1800 --dispatch-seconds 14400
-review="$run/ordinary_independent_review.json"
-"${release[@]}" review "$run" "$APO_SCORER" "$APO_SCORER_SHA256" "$review"
-"${release[@]}" release "$run" "$review" "$(sha256sum "$review" | cut -d' ' -f1)"
+exec "$APO_PYTHON" -B "$code/scripts/apo_batch_mixed.py" "$run" "$APO_FREEZE" "$batch"
