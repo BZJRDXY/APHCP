@@ -7,7 +7,6 @@ revision manifests from the pilot. Each candidate is classified individually.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import tempfile
@@ -22,7 +21,7 @@ from itertools import groupby
 from apo_c_copy_route import ROUTE, nearby_copy_can_be_measured
 from apo_c_component_routes import route as component_route
 from apo_c_site_run import initialize, query, site_path, writer_lock, outside_xray_scope
-from apo_c_use_decisions import UsePolicyError, current_decisions, resolve_publication
+from apo_c_use_decisions import UsePolicyError, current_decisions, resolve_publication, verified_view
 from holo_archive_runtime import durable_json
 from pathlib import Path
 
@@ -33,7 +32,7 @@ import gemmi
 import numpy as np
 from apo_c_discovery_routes import (
     DEPOSITED_SITE_MODE, EXACT_SEQUENCE_SITE_MODE, PAIR_MODE, deposited_copy_proof, deposited_site, exact_deposited_pair,
-    fixed_holo_chain_site,
+    bind_holo_review, entity_route_basis, fixed_holo_chain_site, holo_role_reviews, routed_entity_proof,
 )
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_triplet_regression import residue_index
@@ -167,17 +166,20 @@ def prepare(root, system_id):
     holo, prepared = auto.prepare_holo(case)
     if prepared is None:
         raise ValueError("Holo geometry unavailable")
-    if expected := run.get("holo_role_review_sha256"):
-        payload = (root / "holo_role_review.json").read_bytes()
-        if hashlib.sha256(payload).hexdigest() != expected:
-            raise ValueError("Holo role review manifest differs from the frozen run")
-        if review := json.loads(payload).get(system_id):
-            holo["reviewed_holo_role"] = science.bind_reviewed_holo_role(holo, review)
+    bind_holo_review(holo, holo_role_reviews(root, run).get(system_id))
     route = query(root, system_id)
     canonical = route["accession"]
     if canonical != entry["accession"]:
         raise ValueError("frozen and retrieved accessions differ")
+    if "entity_route_basis" in route:
+        holo["has_frozen_entity_routes"] = True
     exact_sequence = route.get("identity_mode") == EXACT_SEQUENCE_SITE_MODE
+    if sequence_route := route.get("exact_sequence_route", route if exact_sequence else None):
+        proof = fixed_holo_chain_site(holo,prepared,require_reference=False)
+        if (proof is None or proof != sequence_route.get("fixed_deposited_site")
+                or (sequence_route["system_id"], sequence_route["holo"]) != (system_id,case["pdb"])):
+            raise ValueError("frozen exact sequence route disagrees with the Holo original")
+        holo["exact_sequence_site_discovery"] = proof
     if "fixed_deposited_site" in route or route.get("identity_mode") == DEPOSITED_SITE_MODE:
         proof = fixed_holo_chain_site(holo,prepared,require_reference=not exact_sequence)
         if (proof is None or proof != route.get("fixed_deposited_site")
@@ -340,7 +342,13 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         result.update(status="REVIEW", reasons=["HOLO_TARGET_PARTIAL_OR_COMPLEX"],
                       holo_scope_blockers=source["holo_scope_blockers"])
     elif not source.get("source"):
-        result.update(status="TECHNICAL", reasons=["PINNED_ORIGINAL_UNAVAILABLE"])
+        if source.get("origin") == "source_validation_failed":
+            result.update(status="TECHNICAL", reasons=["FIXED_SOURCE_VALIDATION_FAILED"],
+                          source_error=source["source_error"])
+        elif source.get("origin") == "network_revision_budget_exhausted":
+            result.update(status="TECHNICAL", reasons=["NETWORK_REVISION_BUDGET_EXHAUSTED"])
+        else:
+            result.update(status="TECHNICAL", reasons=["PINNED_ORIGINAL_UNAVAILABLE"])
     else:
         case, holo, prepared = prepare(root, system_id)
         proof = entity_domain_proof(holo, prepared, pdb, entities, source) if prefilter_domain else None
@@ -368,6 +376,12 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         fixed_entities = set(relevant) & set(fixed_discovery.get("sequence_supplement_entities", []))
         if fixed_discovery.get("recovered_mapping"):
             fixed_entities = set(relevant)
+        has_entity_routes = holo.get("has_frozen_entity_routes",False)
+        if has_entity_routes:
+            route = query(root, system_id)
+            basis = {key:entity_route_basis(route,pdb,key.split("_",1)[1]) for key in relevant}
+            fixed_entities = {key for key, paths in basis.items() if "accession" not in paths}
+            result["entity_route_basis"] = basis
         if fixed_entities:
             cfg["verify_fixed_identity_entities"] = {e.split("_", 1)[1] for e in fixed_entities}
         ev = auto.inspect_candidate(root, case, prepared, pdb, origins, cfg, original=fixed)
@@ -380,10 +394,21 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
             result["cpu_s"] = time.process_time() - cpu
             result["wall_s"] = time.monotonic() - initial
             return result
-        route = query(root, system_id)
+        if not has_entity_routes:
+            route = query(root, system_id)
         strict_site = holo.get("identity_reconciliation", {}).get("mode") == PAIR_MODE
         extras = set(route.get("sequence_supplement_entities", []))
-        if (strict_site or extras or fixed_entities) and ev.get("entities"):
+        if has_entity_routes and ev.get("entities"):
+            block = gemmi.cif.read(source["source"][0]).sole_block()
+            for entity in ev["entities"]:
+                for observation in entity.get("assembly_observations", []):
+                    if observation.get("status") != "ACTUAL_CONTACTS_MEASURED":
+                        continue
+                    proof, basis = routed_entity_proof(root,route,holo,prepared,block,pdb,entity,observation)
+                    observation["entity_identity_route"] = basis
+                    if "accession" not in basis["bases"]:
+                        observation["deposited_identity_proof"] = proof
+        elif (strict_site or extras or fixed_entities) and ev.get("entities"):
             hsite = deposited_site(holo, prepared, route["mapping"]["mappings"])
             block = gemmi.cif.read(source["source"][0]).sole_block()
             for entity in ev["entities"]:
@@ -469,6 +494,8 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
                         R_free=numeric(block, "_refine.ls_R_factor_R_free"),
                         geometry=metrics,
                         method=methods,
+                        **({"entity_identity_route":o["entity_identity_route"]}
+                           if "entity_identity_route" in o else {}),
                         **({"readback_route": routed} if routed else {}),
                     )
                 )
@@ -544,10 +571,18 @@ def screen_locked(job):
         if prior["system_id"] != case_id or prior["pdb"] != pdb:
             raise ValueError(f"cached result does not belong to {case_id} {pdb}")
         previous = prior["input"]
-        if any(previous[k] != v for k, v in key.items() if k != "source_sha256") or (
-            previous["source_sha256"] and previous["source_sha256"] != key["source_sha256"]
-        ):
+        if any(previous[k] != v for k, v in key.items() if k != "source_sha256"):
             raise ValueError(f"pinned input changed for {case_id} {pdb}")
+        if previous["source_sha256"] and previous["source_sha256"] != key["source_sha256"]:
+            if source.get("origin") != "source_validation_failed":
+                raise ValueError(f"pinned input changed for {case_id} {pdb}")
+            # Keep the exact screening receipt and its verified timestamp. Until the
+            # original is restored, block consumers on the same receipt fingerprint.
+            delivery = site / "deliveries" / (pdb + ".technical.json")
+            durable_json(delivery, dict(status="RETRYABLE_TECHNICAL", reason="FIXED_SOURCE_VALIDATION_FAILED",
+                system_id=case_id, pdb=pdb, screen_sha256=sha(location / "screen.json"),
+                source_error=source["source_error"], updated_utc=now()))
+            return case_id, pdb, "TECHNICAL"
         if previous == key and prior["status"] != "TECHNICAL" and not prior.get("copy_technical_gaps"):
             return case_id, pdb, effective(prior)
     out = Path(tempfile.mkdtemp(prefix="attempt-", dir=attempts))
@@ -565,7 +600,7 @@ def screen_locked(job):
     return case_id, pdb, effective(result)
 
 
-def rank_sites(root, samples, counts, online=False):
+def rank_sites(root, samples, counts, online=False, *, require_independent_first=False):
     decisions = resolve_publication(root)[1] if online else current_decisions(root)
     cfg = read_json(root / "run.json")
     routing = cfg.get("route_complete_nearby_copies") or cfg.get("component_route")
@@ -598,9 +633,20 @@ def rank_sites(root, samples, counts, online=False):
                     if rejected.is_file() and read_json(rejected).get("screen_sha256") == fingerprint:
                         continue
                     raise ValueError(f"missing delivery result for {sid} {pdb}")
-                if decisions.binding is not None:
+                if decisions.binding is not None or require_independent_first:
                     key = ("assembly", "model", "instance")
-                    view = decisions.receipt(raw_receipt)
+                    try:
+                        view = verified_view(root, sid, pdb, require_independent=require_independent_first)
+                    except FileNotFoundError:
+                        if resolve_publication(root)[0] == root.resolve():
+                            raise
+                        continue
+                    except UsePolicyError as error:
+                        if error.reason != "PAIR_READBACK_RETRYABLE":
+                            raise
+                        continue
+                    if view["screen_sha256"] != fingerprint:
+                        continue
                     eligible = {tuple(row["apo_observation"][k] for k in key) for row in view["records"]}
                     record["copies"] = [copy for copy in record["copies"] if tuple(copy[k] for k in key) in eligible]
                     if not record["copies"]:
@@ -627,7 +673,8 @@ def rank_sites(root, samples, counts, online=False):
 def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_attempts=2, deadline=30,
                cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False,
                release_retry_slot=False, defer_ineligible_holo=False, max_assembly_instances=128,
-               require_use_policy=False, resolve_sealed_originals=False):
+               require_use_policy=False, resolve_sealed_originals=False, shared_fetch_root=None,
+               require_independent_first=False, network_revision_limit=None, log_worker_metadata=False):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
@@ -681,6 +728,14 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
             policy["max_assembly_instances"] = max_assembly_instances
         if binding is not None:
             policy["require_use_policy"] = True
+        if shared_fetch_root is not None:
+            policy["shared_fetch_root"] = str(Path(shared_fetch_root).resolve())
+        if require_independent_first:
+            policy["require_independent_first"] = True
+        if network_revision_limit is not None:
+            policy["network_revision_limit"] = network_revision_limit
+        if log_worker_metadata:
+            policy["log_worker_metadata"] = True
         if policy_path.exists():
             previous = read_json(policy_path)
             started = previous["started_utc"]
@@ -737,7 +792,11 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
                                         policy["cache_before"], catalog=read_json(root / "run.json")["catalog"],
                                         pause=pause_path.exists, priority=priority, started_utc=started, rounds=rounds,
                                         async_delivery=async_delivery, release_retry_slot=release_retry_slot,
-                                        deferred_sites=deferred)
+                                        deferred_sites=deferred,
+                                        shared_fetch_root=Path(policy["shared_fetch_root"]) if shared_fetch_root else None,
+                                        require_independent_first=require_independent_first,
+                                        network_revision_limit=network_revision_limit,
+                                        log_worker_metadata=log_worker_metadata)
         except Exception:
             checkpoint("interrupted")
             raise
@@ -753,7 +812,7 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     finish = now()
     screen_seconds = time.monotonic() - clock
     t = time.monotonic()
-    result = rank_sites(root, samples, counts, online)
+    result = rank_sites(root, samples, counts, online, require_independent_first=require_independent_first)
     ru = resource.getrusage(resource.RUSAGE_CHILDREN)
     durable_json(
         root / "screen_cost.json",
@@ -770,7 +829,10 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
     )
     if online:
         pending_delivery = next(root.glob('by_site/*/deliveries/*.technical.json'), None)
-        checkpoint('delivery_pending' if pending_delivery else 'screened')
+        source_cost = read_json(root / "source_delivery_cost.json")
+        state = ("source_pending" if source_cost["source_validation_failures"]
+                 else "delivery_pending" if pending_delivery else "screened")
+        checkpoint(state)
     print("RANKED", {h: len(rows) for h, rows in result.items()}, flush=True)
 
 
@@ -786,6 +848,12 @@ def main():
     parser.add_argument("--resolve-sealed-originals", action="store_true",
                         help="resolve exact originals from the sealed catalog and explicit approved cache, without downloading")
     parser.add_argument("--fetch-missing", action="store_true", help="fetch missing frozen revisions and deliver ready pairs")
+    parser.add_argument("--shared-fetch-root", type=Path,
+                        help="share an explicit cohort's frozen-revision claims and common coordinate lanes")
+    parser.add_argument("--network-revision-limit", type=int,
+                        help="total distinct revisions reserved for this ordinary Run across invocations")
+    parser.add_argument("--require-independent-first", action="store_true",
+                        help="rank and count only exact current independently approved observations")
     parser.add_argument("--fetch-workers", type=int, default=2)
     parser.add_argument("--max-fetch-attempts", type=int, default=2, help="total per pinned file across resumes")
     parser.add_argument("--fetch-deadline", type=float, default=30)
@@ -802,6 +870,8 @@ def main():
     parser.add_argument("--require-use-policy", action="store_true",
                         help="require a version and SHA-256 registered in run.json")
     parser.add_argument("--complete-candidate-limit", type=int, default=256)
+    parser.add_argument("--complete-supplement-candidates",type=int,default=0,
+                        help="on resume, add one bounded exact-sequence pass for fully screened zero-first sites")
     parser.add_argument("--complete-network-revisions", type=int, default=128)
     parser.add_argument("--complete-wall-seconds", type=int, default=14400)
     control = parser.add_mutually_exclusive_group()
@@ -813,6 +883,11 @@ def main():
         parser.error("worker counts and deadlines must be positive; attempts may be zero for a cache-only run")
     if args.resolve_sealed_originals and (args.fetch_missing or args.resume):
         parser.error("--resolve-sealed-originals is a separate offline, zero-download mode")
+    if args.network_revision_limit is not None and args.network_revision_limit < 0:
+        parser.error("ordinary revision allowance cannot be negative")
+    if (args.shared_fetch_root or args.require_independent_first or args.network_revision_limit is not None) and (
+            not args.fetch_missing or args.complete_sites or args.complete_discovery or args.resume):
+        parser.error("shared fetching and the independent first view are registered by a new ordinary online Run")
     root = args.run.resolve()
     if args.complete_discovery:
         from apo_c_complete_site import discover_complete
@@ -873,12 +948,13 @@ def main():
                     if (args.resolve_sealed_originals or args.async_delivery or args.fetch_order!="priority"
                             or args.fetch_workers>4 or args.max_fetch_attempts>2 or args.fetch_deadline>90
                             or min(args.complete_candidate_limit,args.complete_wall_seconds) < 1
-                            or args.complete_network_revisions<0):
+                            or min(args.complete_network_revisions,args.complete_supplement_candidates)<0):
                         parser.error("complete-site online mode requires fixed priority, at most four lanes and two 90-second attempts")
                     settings=dict(workers=args.workers,fetch_workers=args.fetch_workers,fetch_attempts=args.max_fetch_attempts,
                         fetch_deadline=args.fetch_deadline,cache_runs=str(args.apo_cache_runs.resolve()) if args.apo_cache_runs else None,
                         network_revision_limit=args.complete_network_revisions,candidate_limit=args.complete_candidate_limit,
-                        wall_seconds=args.complete_wall_seconds,cache_before=args.apo_cache_before)
+                        wall_seconds=args.complete_wall_seconds,cache_before=args.apo_cache_before,
+                        supplement_candidate_limit=args.complete_supplement_candidates)
                     complete_online(root,settings,resume=args.resume)
                 else:
                     if args.resolve_sealed_originals:
@@ -902,7 +978,10 @@ def main():
                            async_delivery=args.async_delivery, release_retry_slot=args.release_retry_slot,
                            defer_ineligible_holo=args.defer_ineligible_holo,
                            max_assembly_instances=args.max_assembly_instances, require_use_policy=args.require_use_policy,
-                           resolve_sealed_originals=args.resolve_sealed_originals)
+                           resolve_sealed_originals=args.resolve_sealed_originals,
+                           shared_fetch_root=args.shared_fetch_root,
+                           require_independent_first=args.require_independent_first,
+                           network_revision_limit=args.network_revision_limit)
         except UsePolicyError as error:
             gap = dict(error.as_receipt(), updated_utc=now())
             durable_json(root / "use_policy.technical.json", gap)

@@ -11,7 +11,7 @@ import requests
 
 import apo_c_autopilot as auto
 import apo_c_pilot as api
-from apo_c_pair import reference_positions
+from apo_c_pair import reference_positions, revision, sequence_map
 from apo_c_site_run import site_name
 from holo_archive_runtime import durable_json
 
@@ -158,7 +158,8 @@ def fixed_holo_chain_site(holo, prepared, *, require_reference=True):
     return identity
 
 
-def exact_deposited_pair(holo_site, block, entity, observation, *, allow_other_accession, run=None):
+def exact_deposited_pair(holo_site, block, entity, observation, *, allow_other_accession, run=None,
+                         cached_only=False):
     """Confirm a full construct, species and exact pocket on the candidate original."""
     if not holo_site:
         return None
@@ -181,7 +182,7 @@ def exact_deposited_pair(holo_site, block, entity, observation, *, allow_other_a
     if candidate['taxon'] != holo_site['taxon']:
         if run is None:
             return None
-        species = matching_deposited_species(run, holo_site['taxon'], candidate['taxon'])
+        species = matching_deposited_species(run, holo_site['taxon'], candidate['taxon'], cached_only=cached_only)
         if species is None:
             return None
         proof['shared_species'] = species
@@ -208,7 +209,7 @@ def matching_deposited_species(run, left, right, *, cached_only=False):
     return {'taxon': a, 'receipts': [left_receipt, right_receipt]}
 
 
-def deposited_copy_proof(run, prepared, hsite, block, entity, observation):
+def deposited_copy_proof(run, prepared, hsite, block, entity, observation, *, cached_only=False):
     from apo_c_union_triage import accessions
     hblock = prepared[0]
     acc = hsite['deposited_accession']
@@ -238,6 +239,9 @@ def deposited_copy_proof(run, prepared, hsite, block, entity, observation):
         return None
     receipts = []
     if left != right:
+        if cached_only and not all((run / 'http' / 'taxon' / f'{taxon}.json').is_file()
+                                   for taxon in (left, right)):
+            return None
         sp1, r1 = taxonomy_species(run, left)
         sp2, r2 = taxonomy_species(run, right)
         if not sp1 or sp1 != sp2:
@@ -246,15 +250,72 @@ def deposited_copy_proof(run, prepared, hsite, block, entity, observation):
     return dict(deposited_accession=acc, holo_label=hsite['label'], candidate_label=label,
                 candidate_entity=ent, author_chain=chain, organism_ids=[left,right], taxonomy_receipts=receipts,
                 construct_length=len(hseq), monomer_sequence_sha256=hashlib.sha256(' '.join(hseq).encode()).hexdigest(),
-                pocket_positions=hsite['site_positions'])
+                pocket_positions=[list(pair) for pair in hsite['site_positions']])
+
+
+def holo_role_reviews(root, config):
+    if not (expected := config.get("holo_role_review_sha256")):
+        return {}
+    payload = (root / "holo_role_review.json").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected:
+        raise ValueError("Holo role review manifest differs from the frozen run")
+    return json.loads(payload)
+
+
+def bind_holo_review(holo, review):
+    if review is not None:
+        from apo_c_science import bind_reviewed_holo_role
+
+        holo["reviewed_holo_role"] = bind_reviewed_holo_role(holo, review)
+
+
+def ordinary_admission(case, catalog, review):
+    """Use the standard coordinate rules for evidence that only depends on Holo."""
+    import apo_c_science as science
+
+    base = {"system_id": case["id"], "identity": case["identity"], "source_uri": case["source_uri"]}
+    if len(case["identity"]["binding_instances"]) != 1:
+        return None, dict(base, status="HOLO_SCIENCE_DEFERRED", reasons=["required_chain_count"])
+    try:
+        holo, prepared = auto.prepare_holo(case | auto.read_holo_role(catalog, case))
+    except (OSError, ValueError, RuntimeError, KeyError, IndexError) as error:
+        return None, dict(base, status="TECHNICAL_HOLO_ADMISSION", reasons=["fixed_holo_evidence_unreadable"],
+                          error=str(error))
+    block, structure = prepared[:2]
+    methods = [gemmi.cif.as_string(v) for v in block.find_values("_exptl.method")]
+    if methods != ["X-RAY DIFFRACTION"]:
+        return None, dict(base, status="HOLO_EXPERIMENT_OUTSIDE_SCOPE", reasons=["experiment_method"],
+                          methods=methods)
+    bind_holo_review(holo, review)
+    reasons = science.coordinate_target_blockers(holo)
+    if len(structure) != 1:
+        reasons.append("multiple_deposited_models")
+    qc = ("coordinate_identity", "experimental_fidelity", "topology", "partner_scope_qc")
+    reasons.extend("qc_" + key for key in qc if holo["qc"].get(key) != "PASS")
+    role = science.deposited_target_role(holo, block, structure)
+    if role["status"] == "UNRESOLVED":
+        reasons.append("holo_target_role_unresolved")
+    for member in holo["target_members"]:
+        atoms = member["observed_heavy_atoms"]
+        if any(a["altloc"] for a in atoms) and not science.complete_altlocs(
+                atoms, set(member["observed_heavy_atom_names"])):
+            reasons.append("incomplete_target_altloc")
+            break
+    status = "HOLO_SCIENCE_DEFERRED" if reasons else "READY_FOR_DISCOVERY"
+    return (holo, prepared) if not reasons else None, dict(base, status=status, reasons=reasons,
+        role_status=role["status"], review_status=holo.get("reviewed_holo_role", {}).get("status"), methods=methods)
 
 
 def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=False,
-                 recover_deposited_site=False):
+                 recover_deposited_site=False, prechecked=None):
     pdb, sid = case['pdb'], case['id']
-    if api.sha(Path(case['source_uri'])) != case['identity']['source_sha256']:
-        raise ValueError('Holo original differs from frozen input')
-    block = gemmi.cif.read(case['source_uri']).sole_block()
+    if prechecked is None:
+        if api.sha(Path(case['source_uri'])) != case['identity']['source_sha256']:
+            raise ValueError('Holo original differs from frozen input')
+        block = gemmi.cif.read(case['source_uri']).sole_block()
+    else:
+        _, prepared = prechecked
+        block = prepared[0]
     methods = [gemmi.cif.as_string(v) for v in block.find_values('_exptl.method')]
     if methods != ['X-RAY DIFFRACTION']:
         return None, {'status': 'HOLO_EXPERIMENT_OUTSIDE_SCOPE', 'method': methods}
@@ -274,7 +335,7 @@ def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=F
         search = {'mappings': mapped, 'sifts_info': receipt, 'searches': []}
     if not mapped and not recover_deposited_site:
         return None, {'status': 'NO_TARGET_CHAIN_MAPPING'}
-    holo, prepared = auto.prepare_holo(case)
+    holo, prepared = prechecked if prechecked is not None else auto.prepare_holo(case)
     if prepared is None:
         return None, {'status': 'TARGET_OUTSIDE_SINGLE_CHAIN_SCOPE'}
     deposited = set(prepared[4])
@@ -348,6 +409,16 @@ def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=F
                        accession_entities=len(primary), supplemental_entities=len(extra))
 
 
+def exact_deposited_sequence_query(run, sequence):
+    """The existing exact-sequence RCSB proposal search, shared by site types."""
+    if not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
+        raise ValueError("exact search requires an unambiguous deposited protein sequence")
+    seq_sha=hashlib.sha256(sequence.encode()).hexdigest()
+    node = {"type":"terminal","service":"sequence","parameters":{
+        "sequence_type":"protein","value":sequence,"identity_cutoff":1.0,"evalue_cutoff":1}}
+    return api.rcsb_query(run,"eq_"+seq_sha,node)
+
+
 def freeze_exact_site_sequence(run,case):
     """A search fallback where both fixed structures must prove exact sequence and organism."""
     holo,prepared = auto.prepare_holo(case)
@@ -360,10 +431,7 @@ def freeze_exact_site_sequence(run,case):
     sequence = "".join(prepared[2])
     if anchored is None or not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
         return None,{"status":"EXACT_SEQUENCE_TARGET_IDENTITY_UNRESOLVED"}
-    seq_sha=hashlib.sha256(sequence.encode()).hexdigest()
-    node = {"type":"terminal","service":"sequence","parameters":{
-        "sequence_type":"protein","value":sequence,"identity_cutoff":1.0,"evalue_cutoff":1}}
-    result=api.rcsb_query(run,"eq_"+seq_sha,node)
+    result=exact_deposited_sequence_query(run,sequence)
     entities=defaultdict(list)
     for hit in sorted({x["identifier"].upper() for x in result["hits"]}):
         pdb=hit.split("_")[0]
@@ -377,6 +445,162 @@ def freeze_exact_site_sequence(run,case):
                     "status":"HAS_CANDIDATES" if entities else "ZERO_CANDIDATES",
                     "identity_mode":EXACT_SEQUENCE_SITE_MODE,"candidates":len(entities)}
 
+def accession_entity_basis(route, entity):
+    if entity in route.get("sequence_supplement_entities", ()):
+        return "accession_sequence_supplement"
+    mode = route["identity_mode"]
+    if mode == DEPOSITED_SITE_MODE:
+        return "fixed_deposited_register"
+    return "same_deposited_construct" if mode == PAIR_MODE else "accession"
+
+
+def annotate_entity_routes(primary, alternate):
+    """Keep the two complete query responses and bind evidence to the entities they proposed."""
+    route = dict(primary if primary is not None else alternate)
+    entities = defaultdict(set)
+    paths = defaultdict(list)
+    if primary:
+        for pdb, hits in primary["entities"].items():
+            entities[pdb].update(hits)
+            for entity in hits:
+                paths[entity].append(accession_entity_basis(primary,entity))
+    if alternate:
+        if primary and (primary["system_id"],primary["holo"]) != (alternate["system_id"],alternate["holo"]):
+            raise ValueError("sequence query belongs to another Holo")
+        for pdb,hits in alternate["entities"].items():
+            entities[pdb].update(hits)
+            for entity in hits:
+                paths[entity].append("exact_deposited_sequence")
+        if primary:
+            route["exact_sequence_route"] = alternate
+            route["accession_route_entities"] = primary["entities"]
+    for pdb,hits in entities.items():
+        if any(not re.fullmatch(rf"{pdb}_[1-9][0-9]*", entity) for entity in hits):
+            raise ValueError("proposal does not name an entity of the registered candidate PDB")
+    route["entities"] = {pdb:sorted(hits) for pdb,hits in sorted(entities.items())}
+    route["entity_route_basis"] = {entity: paths[entity] for entity in sorted(paths)}
+    return route
+
+
+def entity_route_basis(route, pdb, entity):
+    key = f"{pdb}_{entity}"
+    if key not in route["entities"].get(pdb, ()):
+        raise ValueError("candidate entity outside the frozen search relation")
+    basis = route["entity_route_basis"][key]
+    exact_only = route["identity_mode"] == EXACT_SEQUENCE_SITE_MODE
+    exact = route if exact_only else route.get("exact_sequence_route")
+    accession = {} if exact_only else route.get("accession_route_entities", route["entities"])
+    expected = []
+    if key in accession.get(pdb, ()):
+        expected.append(accession_entity_basis(route,key))
+    if exact and key in exact["entities"].get(pdb, ()):
+        expected.append("exact_deposited_sequence")
+    if not expected or basis != expected:
+        raise ValueError("entity identity routes differ from the frozen responses")
+    return basis
+
+
+def routed_entity_proof(root, route, holo, prepared, block, pdb, entity, observation, *, cached_only=False):
+    bases = entity_route_basis(route, pdb, entity["entity_id"])
+    proof = None
+    chosen = None
+    for basis in bases:
+        if basis == "accession":
+            break
+        if basis == "same_deposited_construct":
+            hsite = deposited_site(holo, prepared, route["mapping"]["mappings"])
+            if hsite:
+                proof = deposited_copy_proof(root, prepared, hsite, block, entity, observation,
+                                             cached_only=cached_only)
+        elif basis in ("fixed_deposited_register", "accession_sequence_supplement", "exact_deposited_sequence"):
+            if basis == "exact_deposited_sequence":
+                fixed = holo.get("exact_sequence_site_discovery")
+            else:
+                fixed = holo.get("fixed_site_discovery", {}).get("site")
+            proof = exact_deposited_pair(fixed, block, entity["entity_id"], observation,
+                                         allow_other_accession=basis != "fixed_deposited_register",
+                                         run=root, cached_only=cached_only)
+            if not proof and basis == "accession_sequence_supplement" and not fixed:
+                hsite = deposited_site(holo, prepared, route["mapping"]["mappings"])
+                if hsite:
+                    proof = deposited_copy_proof(root, prepared, hsite, block, entity, observation,
+                                                 cached_only=cached_only)
+        else:
+            raise ValueError("unknown frozen entity identity route")
+        if proof:
+            chosen = basis
+            break
+    return proof, {"entity":f"{pdb}_{entity['entity_id']}","bases":bases,"proof_route":chosen}
+
+
+def fixed_construct_rank(holo, prepared, route, pdb, original):
+    """Rank by a cheap fixed-original construct and site observation, without an Apo label."""
+    if not original:
+        return (0,0,0,0,0.0,0.0)
+    path, _, _, pinned_revision = original
+    block = gemmi.cif.read(path).sole_block()
+    if revision(block,pdb)[0] != pinned_revision:
+        raise ValueError("ranking original does not match the fixed revision")
+    methods = [gemmi.cif.as_string(v) for v in block.find_values("_exptl.method")]
+    if methods != ["X-RAY DIFFRACTION"]:
+        return (0,0,0,0,0.0,0.0)
+    from apo_c_union_triage import accessions
+    hblock, _, _, site, hacc = prepared
+    chain = holo["binding_label"]
+    (hentity,) = {entity for label,entity in hblock.find("_struct_asym.",["id","entity_id"]) if label==chain}
+    left = polymer_sequence(hblock,hentity)
+    if not left:
+        return (1,0,0,0,0.0,0.0)
+    best = (1,0,0,0,0.0,0.0)
+    for entity_key in route["entities"][pdb]:
+        entity = entity_key.split("_",1)[1]
+        right = polymer_sequence(block,entity)
+        if not right:
+            continue
+        mapped, stats = sequence_map(left,right)
+        exact = sum(mapped.get(i) and right[mapped[i]-1] == row["component"] or False for i,row in site.items())
+        score = (1, int(exact==len(site)),int(bool(set(hacc)&set(accessions(block,entity)))),exact,
+                 round(stats["identity_on_aligned_positions"],6),
+                 round(min(stats["query_coverage"],stats["candidate_coverage"]),6))
+        best = max(best,score)
+    return best
+
+
+def rank_ordinary_candidates(entities, scores=None):
+    """Optional closed-source ranking. The default remains PDB order."""
+    if scores is None:
+        return sorted(entities)
+    if set(scores)!=set(entities):
+        raise ValueError("sort evidence must cover the complete untruncated candidate list")
+    return sorted(entities,key=lambda pdb:(tuple(-x for x in scores[pdb]),pdb))
+
+
+def ordinary_route(root, case, prechecked, *, sequence_if_at_most, verify_deposited_pair,
+                   recover_deposited_site, recover_exact_sequence):
+    route, note = freeze_route(root, case, sequence_if_at_most,
+                              verify_deposited_pair=verify_deposited_pair,
+                              recover_deposited_site=recover_deposited_site, prechecked=prechecked)
+    gaps = {"UNRESOLVED_TARGET_ALIAS", "NO_TARGET_CHAIN_MAPPING", "UNRESOLVED_TARGET_CHAIN_MAPPING"}
+    alternate = None
+    if recover_exact_sequence and (note["status"] in gaps
+            or note.get("identity_mode") == PAIR_MODE and note.get("candidates", 0) <= 8):
+        try:
+            sequence, detail = freeze_exact_site_sequence(root, case)
+        except (api.RcsbPageError, requests.RequestException) as error:
+            if route is None:
+                raise
+            note.update(status="SUPPLEMENTAL_QUERY_INCOMPLETE",sequence_supplement_error=str(error))
+        else:
+            if sequence and sequence["entities"]:
+                alternate = sequence
+                note = (detail if route is None else note) | {
+                    "prior_discovery_status": note["status"], "exact_sequence_status":detail["status"]}
+    if route or alternate:
+        route = annotate_entity_routes(route, alternate)
+        note.update(candidates=len(route["entities"]), identity_mode=route["identity_mode"])
+    return route, note
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run',type=Path)
@@ -387,6 +611,8 @@ def main():
     parser.add_argument('--verify-deposited-pair', action='store_true',
                         help='test discordant identifiers using both deposited constructs and the observed site')
     parser.add_argument("--recover-exact-sequence-on-identity-gap",action="store_true")
+    parser.add_argument("--precheck-ordinary-holo", action="store_true",
+                        help="register exact ordinary Holo qualification before any candidate query")
     args=parser.parse_args(); root=args.run
     if args.sequence_if_at_most is not None and args.sequence_if_at_most < 0:
         parser.error('--sequence-if-at-most cannot be negative')
@@ -395,20 +621,24 @@ def main():
     samples=api.read_json(root/'samples.json'); wrapped=[]; outcomes={}
     if len({c['id'] for c in samples}) != len(samples):
         parser.error('duplicate site in samples.json')
+    admission = {}
+    if args.precheck_ordinary_holo:
+        config = api.read_json(root / "run.json")
+        reviews = holo_role_reviews(root, config)
     for case in samples:
         sid = case['id']
+        prechecked = None
+        if args.precheck_ordinary_holo:
+            prechecked, row = ordinary_admission(case, config["catalog"], reviews.get(sid))
+            admission[sid] = row
+            if row["status"] != "READY_FOR_DISCOVERY":
+                outcomes[sid] = {k: v for k, v in row.items() if k not in ("identity", "source_uri")}
+                continue
         try:
-            route, note = freeze_route(root, case, args.sequence_if_at_most,
-                                       verify_deposited_pair=args.verify_deposited_pair,
-                                       recover_deposited_site=args.recover_deposited_site)
-            if args.recover_exact_sequence_on_identity_gap and (note["status"] in
-                    {"UNRESOLVED_TARGET_ALIAS","NO_TARGET_CHAIN_MAPPING","UNRESOLVED_TARGET_CHAIN_MAPPING"}
-                    or note.get("identity_mode")==PAIR_MODE and note.get("candidates",0)<=8):
-                alternate, detail = freeze_exact_site_sequence(root,case)
-                if alternate and alternate["entities"]:
-                    if route is not None:
-                        alternate["prior_accession_route"] = route
-                    route,note=alternate,detail | {"prior_discovery_status":note["status"]}
+            route, note = ordinary_route(root, case, prechecked,
+                sequence_if_at_most=args.sequence_if_at_most, verify_deposited_pair=args.verify_deposited_pair,
+                recover_deposited_site=args.recover_deposited_site,
+                recover_exact_sequence=args.recover_exact_sequence_on_identity_gap)
         except (api.RcsbPageError, requests.RequestException) as error:
             route, note = None, dict(status='TECHNICAL_QUERY_FAILURE', reason=str(error))
         outcomes[sid] = note
@@ -417,6 +647,10 @@ def main():
             folder.mkdir(parents=True, exist_ok=True)
             durable_json(folder/'used.json', route)
             wrapped.append(dict(case=case,accession=route['accession']))
+    if args.precheck_ordinary_holo:
+        durable_json(root / "holo_admission.json", dict(
+            catalog=config["catalog"], inputs_sha256=api.sha(root / "samples.json"),
+            role_reviews_sha256=config.get("holo_role_review_sha256"), sites=admission))
     durable_json(root/'discovery_outcomes.json',outcomes)
     durable_json(root/'sample.json',wrapped)
 

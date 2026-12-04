@@ -17,41 +17,79 @@ from apo_c_pilot import next_attempt, now, read_json, sha, write_json
 from holo_archive_runtime import Archive, durable_json, sync_path
 
 
-def fetch_one(root, pin, archive, limit, deadline, receipts=(), *, cache_only=False, pause=None, defer_retry=False):
+class SourceValidationError(ValueError):
+    """An individual fixed-coordinate source cannot be verified."""
+
+
+def shared_fetch_store(root, fetch_workers, limit, deadline):
+    """Bind one set of download lanes and attempt limits to a shared cache."""
+    proof = root / "pool.json"
+    options = dict(format="mmcif_gz", fetch_workers=fetch_workers, max_attempts=limit, deadline=deadline)
+    with writer_lock(root / ".pool.lock"):
+        if proof.is_file():
+            if read_json(proof) != options:
+                raise ValueError("shared archive pool policy differs")
+        else:
+            durable_json(proof, options)
+    return root / "pinned_fetch"
+
+
+def fetch_one(root, pin, archive, limit, deadline, receipts=(), *, cache_only=False, pause=None,
+              defer_retry=False, shared_store=None):
     pdb, rev = pin['pdb'], pin['revision']
     if not re.fullmatch('[A-Z0-9]{4}', pdb) or not re.fullmatch(r'\d+\.\d+', rev):
         raise ValueError('invalid frozen archive identity')
     store = root / 'pinned_fetch' / (pdb + '-v' + rev)
     store.mkdir(parents=True, exist_ok=True)
+    if shared_store is None or cache_only or pin.get('source'):
+        with writer_lock(store / '.fetch.lock') as lease_fd:
+            local = fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause,
+                                 lease_fd, defer_retry)
+        if local is not None or shared_store is None:
+            return local
+    store = shared_store / store.name
     with writer_lock(store / '.fetch.lock') as lease_fd:
-        return fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd, defer_retry)
+        source = fetch_locked(pin, store, archive, limit, deadline, (), cache_only, pause, lease_fd,
+                              defer_retry, owner=str(root))
+        if source and source.get('source'):
+            return dict(pin, source=source['source'], origin='shared_archive_download', receipt=source['receipt'])
+        return source
 
 
-def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd, defer_retry):
+def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pause, lease_fd, defer_retry,
+                 *, owner=None):
     pdb, rev = pin['pdb'], pin['revision']
     proof = store / 'source.json'
 
     def check(source):
-        check_original(pin, source['source'])
-        if source.get('origin') == 'historical_apo_fetch' and sha(Path(source['receipt'])) != source['receipt_sha256']:
-            raise ValueError(f'historical receipt changed for {pdb}')
+        try:
+            check_original(pin, source['source'])
+            if (source.get('origin') == 'historical_apo_fetch'
+                    and sha(Path(source['receipt'])) != source['receipt_sha256']):
+                raise ValueError(f'historical receipt changed for {pdb}')
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            raise SourceValidationError(str(error)) from error
         return source
 
     if pin.get('source'):
         return check(pin)
     if proof.exists():
-        return check(read_json(proof))
+        try:
+            source = read_json(proof)
+        except (OSError, ValueError) as error:
+            raise SourceValidationError(str(error)) from error
+        return check(source)
 
     key = f'{pdb}.v{rev.replace(".", "-")}.json'
     # The FETCHED receipt can survive a stop before the source manifest is published.
     def adopt(receipt):
         row = read_json(receipt)
         if row.get('status') != 'FETCHED' or row.get('revision') != rev:
-            raise ValueError(f'incorrect fetch receipt for {pdb} v{rev}')
+            raise SourceValidationError(f'incorrect fetch receipt for {pdb} v{rev}')
         source = dict(pin, source=[row['path'],row['sha256'],row['bytes'],rev],
                       origin='archive_download',receipt=str(receipt))
         if pin.get('expected_sha256') and pin['expected_sha256'] != row['sha256']:
-            raise ValueError(f'pinned checksum differs for {pdb} v{rev}')
+            raise SourceValidationError(f'pinned checksum differs for {pdb} v{rev}')
         check(source)
         write_json(proof, source)
         (receipt.parents[1] / 'downloaded.cif.gz').unlink(missing_ok=True)
@@ -111,7 +149,10 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
             return None
         attempt = store / f'attempt-{number:03d}'
         attempt.mkdir(exist_ok=True)
-        write_json(attempt / 'started.json', {'pdb':pdb,'revision':rev,'started_utc':now()})
+        started = dict(pdb=pdb, revision=rev, started_utc=now())
+        if owner is not None:
+            started['owner'] = owner
+        durable_json(attempt / 'started.json', started)
         trace = {}
 
         def transport(url, max_bytes, seconds):
@@ -228,6 +269,18 @@ def exit_with_controller(controller_pid):
             os._exit(1)
 
 
+def start_worker(controller_pid, metadata_root):
+    exit_with_controller(controller_pid)
+    if metadata_root is not None:
+        from contextlib import ExitStack
+        import atexit
+        from apo_c_complete_online import log_metadata_traffic
+
+        scope = ExitStack()
+        scope.enter_context(log_metadata_traffic(metadata_root))
+        atexit.register(scope.close)
+
+
 def readback_one(root, sid, pdb):
     # This worker may outlive an abruptly killed controller. The next process
     # must serialize writes to the same site's shared Holo assembly.
@@ -239,8 +292,9 @@ def readback_one(root, sid, pdb):
 
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None,
                     *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False,
-                    release_retry_slot=False, deferred_sites=None, complete=False, network_revision_limit=None):
-    from apo_c_use_decisions import resolve_publication
+                    release_retry_slot=False, deferred_sites=None, complete=False, network_revision_limit=None,
+                    shared_fetch_root=None, require_independent_first=False, log_worker_metadata=False):
+    from apo_c_use_decisions import UsePolicyError, resolve_publication, verified_view
 
     if complete and async_delivery:
         raise ValueError("complete-site publication requires the synchronous worker")
@@ -260,9 +314,23 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     snapshot_hits = sum(bool(rows[0][4].get('source')) for rows in relations.values())
     deferred_files = []
     sites = {pdb: {job[1] for job in rows} for pdb, rows in relations.items()}
-    archive = Archive(root / 'fetch_slots', fetch_workers + 1, 1)
+    archive_root = shared_fetch_root or root
+    archive = Archive(archive_root / 'fetch_slots', fetch_workers + 1, 1)
+    shared_store = (shared_fetch_store(shared_fetch_root, fetch_workers, limit, deadline)
+                    if shared_fetch_root is not None else None)
+
+    def run_attempts():
+        attempts = list(root.glob("pinned_fetch/*/attempt-*/started.json"))
+        if shared_store is not None:
+            for pdb, rows in relations.items():
+                pin = rows[0][4]
+                path = shared_store / (pdb + "-v" + pin["revision"])
+                attempts.extend(p for p in path.glob("attempt-*/started.json")
+                                if read_json(p).get("owner") == str(root))
+        return sorted(attempts)
+
     wanted = {}
-    network_started = {p.parent.parent.name.split("-v")[0] for p in root.glob("pinned_fetch/*/attempt-*/started.json")}
+    network_started = {p.parent.parent.name.split("-v")[0] for p in run_attempts()}
     cache_pending, ready = deque(), deque()
     local_work = defaultdict(int)
     resolved, first, delivered = {}, {}, {}
@@ -289,13 +357,20 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             items = [(only, observations[only])]
             delivered.pop(only, None)
         active_policy = selected
-        for (sid, pdb), (path, stamp) in items:
-            if path.with_name(pdb + ".technical.json").is_file():
+        for (sid, pdb), (path, _) in items:
+            try:
+                receipt = verified_view(root, sid, pdb, require_independent=require_independent_first)
+            except UsePolicyError as error:
+                if error.reason != "PAIR_READBACK_RETRYABLE":
+                    raise
                 continue
-            raw = read_json(path)
-            if (raw["system_id"],raw["pdb"]) != (sid,pdb):
-                raise ValueError("scheduler receipt does not match the frozen relation")
-            if policy.receipt(raw)["records"]:
+            except FileNotFoundError:
+                # A late execution receipt is not published by an older curation view.
+                if current_root == root.resolve() or not path.is_file():
+                    raise
+                continue
+            if receipt["records"]:
+                stamp = receipt["verified_utc"]
                 delivered[sid,pdb] = dict(system_id=sid, pdb=pdb, pair_verified_utc=stamp,
                     observed_this_invocation_s=round(time.monotonic()-clock, 4),
                     seconds_since_run_start=round(datetime.fromisoformat(stamp).timestamp()-start_epoch, 4))
@@ -358,7 +433,8 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             allowed_holo = set(read_json(frozen_view))
     historical = history_index(cache_runs or root.parent, wanted, root, cache_before, allowed_holo=allowed_holo)
     sealed = sealed_source_receipts(catalog, wanted, cache_before) if catalog else {}
-    worker_options = dict(mp_context=get_context('spawn'), initializer=exit_with_controller, initargs=(os.getpid(),))
+    worker_options = dict(mp_context=get_context('spawn'), initializer=start_worker,
+                          initargs=(os.getpid(), root if log_worker_metadata else None))
     with (ProcessPoolExecutor(workers, **worker_options) as measurements,
           ThreadPoolExecutor(fetch_workers) as networking,
           ThreadPoolExecutor(min(4, workers)) as cached_files,
@@ -408,7 +484,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
         metrics = dict(dispatches=[], extra_wait_max_s=0., export_queue_peak=0, export_wait_max_s=0.,
                        released_retries=0)
         depths = defaultdict(int)
-        counted = {p.name.split('-v')[0] for p in (root/'pinned_fetch').glob('*') if any(p.glob('attempt-*/started.json'))}
+        counted = network_started.copy()
         for pdb in counted:
             for sid in sites.get(pdb, ()):
                 depths[sid] += 1
@@ -438,7 +514,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                     pdb = cache_pending.popleft()
                     refs = tuple(sealed.get(pdb, ())) + tuple(historical.get(pdb, ()))
                     submit(cached_files, fetch_one, 'cache', pdb, root, relations[pdb][0][4],
-                           archive, limit, deadline, refs, cache_only=True)
+                           archive, limit, deadline, refs, cache_only=True, shared_store=shared_store)
                 while cold and running['network'] < fetch_workers:
                     pdb = next_cold()
                     if pdb is None:
@@ -466,7 +542,8 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                     for sid in sites[pdb]:
                         active[sid] += 1
                     submit(networking, fetch_one, 'network', pdb, root, relations[pdb][0][4],
-                           archive, limit, deadline, pause=stop, defer_retry=release_retry_slot)
+                           archive, limit, deadline, pause=stop, defer_retry=release_retry_slot,
+                           shared_store=shared_store)
             if not pending:
                 if stop():
                     break
@@ -482,11 +559,13 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 try:
                     value = future.result()
                 except (OSError, ValueError, RuntimeError) as error:
-                    if not complete or kind not in ("cache", "network"):
+                    if kind not in ("cache", "network") or not (complete or isinstance(error, SourceValidationError)):
                         raise
-                    source = dict(relations[pdb][0][4], source=None, origin="source_validation_failed",
-                                  source_error=str(error))
-                    value = source
+                    pin = relations[pdb][0][4]
+                    value = dict(pin, source=None, origin="source_validation_failed", source_error=str(error))
+                    gap = root / "source_validation_attempts" / (pdb + "-v" + pin["revision"]) / "failure.json"
+                    write_json(next_attempt(gap), dict(pdb=pdb, revision=pin["revision"], sites=sorted(sites[pdb]),
+                                                       stage=kind, error=str(error), observed_utc=now()))
                 if kind == 'delivery':
                     sid, origin = source_kind
                     if value is not None:
@@ -523,8 +602,9 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     paused = bool(cache_pending or ready or cold)
     if not paused:
         durable_json(root / 'resolved_sources.json', resolved)
-    transfers = [read_json(p) for p in sorted((root / 'pinned_fetch').glob('*/attempt-*/transfer.json'))]
-    attempts_started = list((root / 'pinned_fetch').glob('*/attempt-*/started.json'))
+    attempts_started = run_attempts()
+    transfer_paths = [p.with_name('transfer.json') for p in attempts_started]
+    transfers = [read_json(p) for p in transfer_paths if p.is_file()]
     unconfirmed = [p.parent / 'downloaded.cif.gz' for p in attempts_started
                    if not (p.parent / 'transfer.json').is_file()]
     technical = [read_json(p) for p in sorted(root.glob('by_site/*/deliveries/*.technical.json'))]
@@ -548,7 +628,13 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
         sources_still_missing=sorted(p for p,s in resolved.items() if not s['source']
                                      and s['origin'] not in {'method_outside_scope', 'holo_scope_deferred'}),
         verified_pairs=list(delivered.values()), first_by_site=first, paused=paused,
-        pending_technical_deliveries=technical)
+        pending_technical_deliveries=technical,
+        source_validation_failures={p:s['source_error'] for p,s in resolved.items()
+                                    if s['origin']=='source_validation_failed'})
+    if shared_store is not None:
+        cost['shared_fetch_root'] = str(shared_fetch_root)
+        cost['shared_archive_hits'] = sorted(p for p,s in resolved.items()
+                                            if s['origin']=='shared_archive_download')
     write_json(next_attempt(root / 'cost_history' / 'source_delivery_cost.json'), cost)
     durable_json(root / 'source_delivery_cost.json', cost)
     return not paused

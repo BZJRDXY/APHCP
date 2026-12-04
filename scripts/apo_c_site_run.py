@@ -96,6 +96,18 @@ def initialize(root, samples, meta, sources, prefilter):
                                'verify_apo_c_coordinate_screen', 'verify_apo_c_autopilot', 'apo_c_use_decisions',
                                 'apo_c_site_guard', 'apo_c_copy_route', 'apo_c_component_routes',
                                'apo_c_holo_reference', 'holo_v1_export', 'holo_source_mapping')}}
+    if (admission := root / "holo_admission.json").is_file():
+        gate = read_json(admission)
+        outcomes = read_json(root / "discovery_outcomes.json")
+        if (gate["catalog"] != frozen["catalog"]
+                or gate["inputs_sha256"] != sha(root / "samples.json")
+                or gate["role_reviews_sha256"] != read_json(root / "run.json").get("holo_role_review_sha256")
+                or gate["sites"].keys() != outcomes.keys()
+                or any(gate["sites"][key]["status"] != "READY_FOR_DISCOVERY"
+                       or gate["sites"][key]["identity"] != spec["identity"] for key, spec in sites.items())):
+            raise ValueError("ordinary Holo admission disagrees with the frozen inputs")
+        frozen["holo_admission_sha256"] = sha(admission)
+        frozen["discovery_outcomes_sha256"] = sha(root / "discovery_outcomes.json")
     if mode := read_json(root / "run.json").get("component_route"):
         frozen["component_route"] = mode
     if read_json(root / "run.json").get("route_complete_nearby_copies", False):

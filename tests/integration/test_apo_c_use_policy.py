@@ -164,3 +164,61 @@ def test_measured_polymer_overlap_withholds_only_affected_copies(tmp_path):
         locator = dict(system_id=SID, candidate="9AAB", pair_sha256=receipt_sha, copy=record["apo_observation"])
         with pytest.raises(ValueError, match="MEASURED_POLYMER_OVERLAP_REQUIRES_REVIEW"):
             controlled_locator(tmp_path, locator, policy)
+
+
+
+def test_independent_use_follows_exact_receipt_and_current_curation(tmp_path):
+    from apo_c_use_decisions import apo_key, controlled_record, live_index, verified_view
+
+    root = tmp_path
+    bind(root)
+    save(root / "discovery_outcomes.json", {SID: {}})
+    copy_a, copy_b = ({"assembly": "1", "model": 1, "instance": f"1.{chain}"} for chain in "AB")
+    holo = {"revision": "1.1", "source_sha256": "a" * 64, "assembly": "1", "model_scope": [1],
+            "target_residue_instances": [["1.C", "XYZ"]]}
+    apo = {"revision": "1.1", "sha256": "b" * 64}
+    pdb = "9AAB"
+    records = [dict(system_id=SID, candidate=pdb, holo_identity=holo, apo_original=apo, apo_observation=copy)
+               for copy in (copy_a, copy_b)]
+    verified = root / "by_site/holo_9AAA_sample/deliveries/9AAB.verified.json"
+    raw = {"system_id": SID, "pdb": pdb, "verified_utc": "2026-01-01T01:00:00+00:00",
+           "records": records, "audits": [{"target_projection": "MEASURED_NO_OVERLAP"}] * 2}
+    digest = save(verified, raw)
+    a, b = (dict(system_id=SID, candidate=pdb, pair_sha256=digest, copy=copy) for copy in (copy_a,copy_b))
+    assert live_index(root)["sites"][0]["qualified_copies"] == 2
+    assert live_index(root, require_independent=True)["sites"][0]["qualified_copies"] == 0
+
+    def curate(version, approvals, holds=()):
+        view = root / f"current_consumption_v{version}"
+        policy = {"schema_version": 1, "version": f"independent-{version}", "decisions": list(holds),
+                  "independent_apo_qualification": {"version": f"review-{version}", "review_sha256": "e" * 64,
+                                                     "observations": approvals}}
+        binding = {"version": policy["version"], "sha256": save(view / "use_decisions.json", policy)}
+        save(view/"run.json", {"use_decisions": binding})
+        (view/"by_site").symlink_to(root/"by_site", target_is_directory=True)
+        (view/"discovery_outcomes.json").symlink_to(root/"discovery_outcomes.json")
+        save(root/"current_consumption.json", {"current_consumption_root": str(view), "policy": binding,
+                                               "supersedes": [f"current_consumption_v{i}" for i in range(1,version)]})
+        return view
+
+    old = curate(1, [a])
+    original = current_decisions(root, required=True)
+    assert controlled_locator(root, a, original, require_independent=True)["independent_qualification"]["status"] == "APPROVED"
+    with pytest.raises(ValueError, match="NO_EXACT_INDEPENDENT_APPROVAL"):
+        controlled_locator(root, b, original, require_independent=True)
+    assert [r["apo_observation"] for r in verified_view(root, SID, pdb, require_independent=True)["records"]] == [copy_a]
+    assert live_index(root, require_independent=True)["sites"][0]["qualified_copies"] == 1
+
+    hold = {"system_id": SID, "holo": holo_key(holo), "apo": apo_key(pdb, apo, copy_a),
+            "status": "HOLD_INDEPENDENT_REVIEW", "use": "EMPTY_SITE_APO", "reason": "review pending",
+            "effective_utc": "2026-01-01T00:00:00+00:00", "evidence": {"method": "review"}}
+    curate(2, [a, b], [hold])
+    assert live_index(old, require_independent=True)["sites"][0]["first"]["eligible_instances"] == [copy_b]
+    with pytest.raises(ValueError, match="HOLD_INDEPENDENT_REVIEW"):
+        controlled_record(verified, copy_a, original, require_independent=True)
+    assert controlled_record(verified, copy_b, original, require_independent=True)["independent_qualification"]["evidence_version"] == "review-2"
+
+    new_hash = save(verified, raw | {"verified_utc": "2026-01-01T02:00:00+00:00"})
+    assert live_index(old, require_independent=True)["sites"][0]["first"] is None
+    with pytest.raises(ValueError, match="NO_EXACT_INDEPENDENT_APPROVAL"):
+        controlled_locator(root, b | {"pair_sha256": new_hash}, original, require_independent=True)

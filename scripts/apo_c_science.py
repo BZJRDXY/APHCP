@@ -11,6 +11,7 @@ from apo_c_site_guard import PERIPHERAL_STERIC, steric_margin
 from apo_c_pair import align_coordinates, ca, get_sequence, reference_positions, reference_segments
 from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
 from holo_source_mapping import assembly_instances, connection_edges, observed_endpoint
+from apo_c_triplet_regression import COVALENT_MODIFICATIONS, apo_connection_edges
 
 
 RULE = 'single-chain-observed-site-v6'
@@ -496,9 +497,9 @@ def inspect_observation(obs, holo_geometry, structure, block, alignment, *, holo
     linked_site = []
     positions = {str(r['author_seq']) for r in obs['mapped_site'] if 'author_seq' in r}
     label_positions = {str(r['candidate_label_seq']) for r in obs['mapped_site'] if r['candidate_label_seq'] is not None}
-    edges = list(connection_edges(block))
+    edges = list(apo_connection_edges(block))
     for edge in edges:
-        if edge['kind'] == 'covale' and any(end['label_asym'] == label and
+        if edge['kind'] in COVALENT_MODIFICATIONS and any(end['label_asym'] == label and
                 (str(end['label_seq']) in label_positions or str(end['auth_seq']) +
                  str(end.get('insertion') or '').replace('?', '').replace('.', '') in positions)
                 for end in edge['ends']):

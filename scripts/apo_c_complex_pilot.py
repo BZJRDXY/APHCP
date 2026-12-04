@@ -4,14 +4,17 @@ import argparse
 from collections import Counter, defaultdict
 from itertools import islice, product
 from pathlib import Path
+from typing import NamedTuple
 
 import gemmi
 import numpy as np
 from scipy.spatial import cKDTree
 
 from apo_c_chain_equivalence import assignment_evidence, symmetry_proof
-from apo_c_pair import atom_pos, ca, exact_construct_containment, get_sequence, reference_positions, revision
+from apo_c_discovery_routes import organism_id, polymer_sequence
+from apo_c_pair import atom_pos, ca, exact_construct_containment, get_sequence, reference_positions, revision, sequence_map
 from apo_c_pilot import now, read_json, sha, write_json
+from apo_c_site_run import digest
 from apo_c_triplet_regression import connections_for_target, positive_heavy, residue_index, target_members
 from apo_c_target_scope import fixed_target_scope
 from apo_c_union_triage import accessions
@@ -33,50 +36,113 @@ def open_original(path, expected_pdb, expected_revision, expected_hash):
     return block, structure, models
 
 
-def chain_key(block, structure, label, rows):
-    """Pair exact deposited monomers and one supported accession for these copies."""
+class DepositedChain(NamedTuple):
+    accession: str | None
+    sequence: tuple
+    monomers: tuple
+    reference: dict
+    entity: str
+    author: str
+    taxon: str | None
+    accessions: tuple
+
+
+def chain_key(block, structure, label, rows, *, allow_aligned_register=False):
+    """Describe the actual deposited polymer even if its UniProt namespace is absent."""
     polymers = [(author, residue) for author, residue in rows
                 if residue.entity_type == gemmi.EntityType.Polymer]
-    if not polymers or len({r.entity_id for _, r in polymers}) != 1:
+    entities = {str(r.entity_id) for _,r in polymers}
+    authors = {author for author,_ in polymers}
+    if len(entities)!=1 or len(authors)!=1 or any(r.subchain!=label for _,r in polymers):
         return None
-    entity = str(polymers[0][1].entity_id)
-    ids = accessions(block, entity)
-    if len(ids) != 1:
+    entity,author=entities.pop(),authors.pop()
+    ids=tuple(sorted(accessions(block,entity)))
+    record=structure.get_entity(entity)
+    declared=polymer_sequence(block,entity)
+    if not record or not record.full_sequence or not declared or tuple(record.full_sequence)!=declared:
         return None
-    record = structure.get_entity(entity)
-    if record is None or not record.full_sequence:
+    sequence=tuple(get_sequence(structure,polymers))
+    if not sequence or ("X" in sequence and not allow_aligned_register):
         return None
-    sequence = get_sequence(structure, polymers)
-    if not sequence or 'X' in sequence or any(r.subchain != label for _, r in polymers):
+    if any(r.label_seq and (not 1<=r.label_seq<=len(declared) or declared[r.label_seq-1]!=r.name)
+           for _,r in polymers):
         return None
-    accession = next(iter(ids))
-    authors = {author for author, _ in polymers}
-    ref = reference_positions(block, accession, next(iter(authors))) if len(authors) == 1 else {}
-    return accession, sequence, tuple(record.full_sequence), ref
+    accession=ids[0] if len(ids)==1 else None
+    ref=reference_positions(block,accession,author) if accession else {}
+    return DepositedChain(accession,sequence,declared,ref,entity,author,organism_id(block,entity),ids)
+
+
+def chain_alignment_evidence(holo, candidate, site_positions, *, allow_aligned_register=False):
+    if holo is None or candidate is None:
+        return None,"DEPOSITED_ENTITY_OR_MONOMER_SCOPE_UNRESOLVED"
+    same_accession = bool(holo.accession and holo.accession==candidate.accession)
+    # Never use an unknown one-letter monomer to establish exact containment.
+    span=(exact_construct_containment(holo.sequence,candidate.sequence,site_positions)
+          if "X" not in holo.sequence and "X" not in candidate.sequence else None)
+    if span is not None:
+        left,right,n=span
+        if holo.monomers[left-1:left+n-1]==candidate.monomers[right-1:right+n-1]:
+            if same_accession:
+                return {left+i:right+i for i in range(n)},"SHARED_DEPOSITED_ACCESSION"
+            # No author-chain spelling, RCSB hit or local similarity can establish
+            # this identity. Require both fixed full constructs and one source taxon.
+            if not holo.taxon or holo.taxon!=candidate.taxon:
+                return None,"EXACT_CONSTRUCT_WITH_UNRESOLVED_OR_DIFFERENT_TAXON"
+            if not (len(holo.monomers)==len(candidate.monomers)==n and holo.monomers==candidate.monomers
+                    and n>=40 and len(set(holo.sequence))>=5):
+                return None,"NO_SHARED_ACCESSION_AND_FULL_CONSTRUCT_NOT_EXACT"
+            return {left+i:right+i for i in range(n)},"EXACT_DEPOSITED_MONOMERS_AND_TAXON"
+    if not same_accession:
+        return None,"NO_SHARED_ACCESSION_OR_EXACT_TAXON_CONSTRUCT"
+    mapped, basis = shared_reference_register(holo, candidate, site_positions)
+    if mapped is not None or not allow_aligned_register:
+        return mapped, basis
+    return aligned_deposited_register(holo, candidate, site_positions)
+
+
+def shared_reference_register(holo, candidate, site_positions):
+    if not holo.reference or not candidate.reference:
+        return None,"NO_COMPARABLE_DEPOSITED_REFERENCE_REGISTER"
+    reverse={ref:pos for pos,ref in candidate.reference.items()}
+    if len(reverse)!=len(candidate.reference):
+        return None,"CANDIDATE_REGISTER_NOT_UNIQUE"
+    mapped={p:reverse[u] for p,u in holo.reference.items()
+            if u in reverse and 0<p<=len(holo.monomers) and 0<reverse[u]<=len(candidate.monomers)}
+    if (not set(site_positions)<=mapped.keys() or len(mapped)<.85*min(len(holo.monomers),len(candidate.monomers))
+            or any(holo.monomers[p-1]!=candidate.monomers[mapped[p]-1] for p in site_positions)
+            or sum(holo.monomers[p-1]==candidate.monomers[q-1] for p,q in mapped.items())<.95*len(mapped)):
+        return None,"DEPOSITED_REGISTER_SITE_OR_CONSTRUCT_COVERAGE_INSUFFICIENT"
+    return mapped,"SHARED_ACCESSION_OBSERVED_REGISTER"
+
+
+ALIGNED_REGISTER = "SHARED_ACCESSION_TAXON_AND_STABLE_DEPOSITED_ALIGNMENT"
+
+
+def aligned_deposited_register(holo, candidate, site_positions):
+    if not holo.taxon or holo.taxon != candidate.taxon:
+        return None, "ALIGNED_REGISTER_TAXON_UNRESOLVED_OR_DIFFERENT"
+    left, right = holo.monomers, candidate.monomers
+    mapping, stats = sequence_map(left, right)
+    if min(stats["query_coverage"], stats["candidate_coverage"]) < .90 or stats["identity_on_aligned_positions"] < .99:
+        return None, "ALIGNED_REGISTER_CONSTRUCT_COVERAGE_OR_IDENTITY_INSUFFICIENT"
+    if (not site_positions or not set(site_positions) <= mapping.keys()
+            or any(left[i-1] != right[mapping[i]-1] or "X" in (holo.sequence[i-1], candidate.sequence[mapping[i]-1])
+                   for i in site_positions)):
+        return None, "ALIGNED_REGISTER_SITE_MONOMER_UNRESOLVED_OR_DIFFERENT"
+    if any(holo.reference[i] != candidate.reference[j] for i, j in mapping.items()
+           if i in holo.reference and j in candidate.reference):
+        return None, "ALIGNED_REGISTER_CONFLICTS_WITH_DEPOSITED_NUMBERING"
+    reverse, _ = sequence_map(right, left)
+    opposite, _ = sequence_map(left[::-1], right[::-1])
+    if (mapping != {i:j for j,i in reverse.items()}
+            or mapping != {len(left)+1-i:len(right)+1-j for i,j in opposite.items()}):
+        return None, "ALIGNED_REGISTER_DEPENDS_ON_ALIGNMENT_DIRECTION"
+    return mapping, ALIGNED_REGISTER
 
 
 def deposited_copy_alignment(holo, candidate, site_positions):
-    """Map a common deposited construct or exact, uniquely placed terminal variant."""
-    if holo is None or candidate is None or holo[0] != candidate[0]:
-        return None
-    span = exact_construct_containment(holo[1], candidate[1], site_positions)
-    if span is not None:
-        start_holo, start_apo, length = span
-        if holo[2][start_holo-1:start_holo+length-1] == candidate[2][start_apo-1:start_apo+length-1]:
-            return {start_holo+n: start_apo+n for n in range(length)}
-    if len(holo)<4 or len(candidate)<4 or not holo[3] or not candidate[3]:
-        return None
-    reverse = {canonical: pos for pos, canonical in candidate[3].items()}
-    if len(reverse) != len(candidate[3]):
-        return None
-    mapped = {p: reverse[u] for p,u in holo[3].items()
-              if u in reverse and 0 < p <= len(holo[2]) and 0 < reverse[u] <= len(candidate[2])}
-    # Require every site residue and a substantially matched deposited common construct.
-    if (not set(site_positions) <= mapped.keys() or len(mapped) < .85*min(len(holo[2]),len(candidate[2]))
-            or any(holo[2][p-1]!=candidate[2][mapped[p]-1] for p in site_positions)
-            or sum(holo[2][p-1]==candidate[2][q-1] for p,q in mapped.items()) < .95*len(mapped)):
-        return None
-    return mapped
+    return chain_alignment_evidence(holo,candidate,site_positions)[0]
+
 
 
 def injective_assignments(choices, compatible=None):
@@ -95,7 +161,7 @@ def injective_assignments(choices, compatible=None):
     yield from assign(0, (), set())
 
 
-def holo_view(block, structure, model, identity):
+def holo_view(block, structure, model, identity, *, allow_aligned_register=False):
     units = assembly_instances(structure, str(identity['assembly']), model, include_water=True)
     bound = [str(x[0]) for x in identity['binding_instances']]
     if not bound or len(bound) != len(set(bound)):
@@ -110,7 +176,8 @@ def holo_view(block, structure, model, identity):
         if copy not in units or units[copy][1] != label or str(units[copy][0].name) != str(operator):
             raise ValueError(f'target member copy is absent or differs in model {model.num}: {copy}')
     members, points, scope = fixed_target_scope(block, units, identity)
-    keys = {key: chain_key(block, structure, units[key][1], units[key][2]) for key in bound}
+    keys = {key: chain_key(block, structure, units[key][1], units[key][2],
+                            allow_aligned_register=allow_aligned_register) for key in bound}
     tree = cKDTree(points)
     footprint = set()
     altlocs = False
@@ -180,28 +247,40 @@ def joint_geometry_constraint(hi, ci, identities, footprint, mapping):
                    for x,y in anchors[h,c] for z,t in anchors[other,counterpart])
     return compatible
 
-def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_assignments):
+def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_assignments, *,
+                        allow_aligned_register=False):
     hi, identities, _, ligand, _, footprint, _ = holo_data[:7]
     ci = assembly_instances(cs, assembly, model, include_water=True)
-    candidate_keys = {key: chain_key(cb, cs, label, rows) for key, (_, label, rows) in ci.items()}
+    candidate_keys = {key: chain_key(cb, cs, label, rows, allow_aligned_register=allow_aligned_register)
+                      for key, (_, label, rows) in ci.items()}
     choices = {key: [] for key in identities}
     sequence_mappings = {}
+    identity_basis = {}
+    identity_gaps = Counter()
+    options = {"allow_aligned_register": True} if allow_aligned_register else {}
     for hkey, identity in identities.items():
         positions = {n for key, n in footprint if key == hkey}
         for ckey, candidate in candidate_keys.items():
-            mapping = deposited_copy_alignment(identity, candidate, positions)
+            mapping,basis = chain_alignment_evidence(identity,candidate,positions,**options)
             if mapping is not None:
                 sequence_mappings[hkey, ckey] = mapping
+                identity_basis[hkey,ckey]=basis
                 choices[hkey].append(ckey)
+            else:
+                identity_gaps[basis]+=1
         choices[hkey].sort()
+    identity_report={"copy_options":choices,"identity_gaps":dict(identity_gaps),
+        "unpaired_required_copies":[key for key in choices if not choices[key]]}
     if any(identity is None for identity in identities.values()):
-        return {'status': 'HOLO_CHAIN_IDENTITY_NEEDS_REVIEW', 'copy_options': choices}
+        return {"status":"HOLO_CHAIN_IDENTITY_NEEDS_REVIEW",**identity_report}
     compatible = joint_geometry_constraint(hi, ci, identities, footprint, sequence_mappings)
     assignments = list(islice(injective_assignments(choices, compatible), max_assignments + 1))
     if len(assignments) > max_assignments:
-        return {'status': 'ASSIGNMENT_BUDGET_EXHAUSTED', 'copy_options': choices, 'assignment_limit': max_assignments}
+        return {"status":"ASSIGNMENT_BUDGET_EXHAUSTED","assignment_limit":max_assignments,**identity_report}
     if not assignments:
-        return {'status': 'NO_JOINT_DEPOSITED_CHAIN_ASSIGNMENT', 'copy_options': choices}
+        return {"status":"NO_JOINT_DEPOSITED_CHAIN_ASSIGNMENT",
+                "assignment_gate":"REQUIRED_SIDE_WITH_NO_DEPOSITED_MATCH" if identity_report["unpaired_required_copies"]
+                else "INJECTIVE_ASSIGNMENT_OR_INTERCHAIN_GEOMETRY",**identity_report}
     measured = []
     for assignment in assignments:
         try:
@@ -226,6 +305,10 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
              'candidate_construct_positions': len(candidate_keys[c][2]),
              'holo_monomers':identities[h][2],
              'candidate_monomers':candidate_keys[c][2],
+             'identity_evidence':identity_basis[h,c],
+             **({'register_sha256':digest(sequence_mappings[h,c])} if identity_basis[h,c] == ALIGNED_REGISTER else {}),
+             'holo_entity':identities[h].entity,'candidate_entity':candidate_keys[c].entity,
+             'holo_taxon':identities[h].taxon,'candidate_taxon':candidate_keys[c].taxon,
              'construct_scope': ('EXACT' if identities[h][2] == candidate_keys[c][2]
                                  else 'TERMINAL_DIFFERENCE_NEEDS_REVIEW')}
             for h, c in assignment
@@ -280,7 +363,7 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
         row.pop('_projected_target', None)
         row.pop('_locally_projected_target', None)
     return {'status': 'JOINT_MEASUREMENT' if all('measurement_gap' not in x for x in measured) else 'JOINT_MEASUREMENT_WITH_GAPS',
-            'copy_options': choices, 'assignments': measured,
+            **identity_report, 'assignments': measured,
             'mapping_conclusion': ('UNIQUE' if len(assignments)==1 else
                                    'OBSERVED_SYMMETRY_EQUIVALENT' if len(classes)==1 else 'MULTIPLE_PHYSICAL_ASSIGNMENTS'),
             'equivalent_assignment_classes': classes, 'symmetry_proofs': equivalence}

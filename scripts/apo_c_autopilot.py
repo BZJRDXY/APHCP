@@ -124,7 +124,7 @@ def prepare_holo(case):
         raise ValueError('Holo binding chain has no unique polymer entity')
     acc = apo_c_union_triage.accessions(block, next(iter(entity_ids)))
     edges = apo_c_triplet_regression.connections_for_target(block, identity)
-    external = [x for x in edges if x['kind'] == 'covale' and sum(x['target_endpoint_membership']) == 1]
+    external = apo_c_triplet_regression.external_covalent_edges(edges)
     public = {'status': 'HOLO_OBSERVED_SITE_READY', 'system_id': case['id'], 'holo_status': case['holo_status'],
               'qc': case.get('qc') or {}, 'role': case.get('role'), 'role_evidence': case.get('role_evidence'),
               'identity': identity, 'source': str(path), 'source_sha256': sha(path),

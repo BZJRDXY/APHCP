@@ -1,0 +1,501 @@
+"""Independently review frozen ordinary batches and open approved copies for downstream use."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+from contextlib import closing
+from pathlib import Path
+
+from apo_c_pilot import read_json, sha
+from apo_c_site_run import writer_lock
+from apo_c_use_decisions import (
+    apo_key,
+    controlled_locator,
+    current_consumer,
+    current_decisions,
+    current_index,
+    holo_key,
+    readback_pending,
+)
+from holo_archive_runtime import durable_json
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def freeze(source, catalog, target):
+    """Stream Holo-only JSONL in input order; the completed directory appears atomically."""
+    require(not target.exists(), "choose a new freeze directory")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp) / "freeze"
+        stage.mkdir()
+        info = catalog.stat()
+        files, pending = {}, []
+
+        def flush():
+            name = f"part_{len(files) + 1:06}.json"
+            require(
+                len(files) < 999999, "batch number exceeds the supported manifest range"
+            )
+            durable_json(stage / name, pending)
+            files[name] = sha(stage / name)
+            pending.clear()
+
+        with (
+            closing(sqlite3.connect(Path(temp) / "ids.sqlite")) as db,
+            source.open("rb") as stream,
+        ):
+            db.execute("CREATE TABLE sites(id TEXT PRIMARY KEY)")
+            source_digest = hashlib.sha256()
+            for number, line in enumerate(stream, 1):
+                source_digest.update(line)
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                sid = row["id"]
+                require(
+                    isinstance(sid, str)
+                    and len(sid.split(":")) == 3
+                    and sid.split(":")[:2] == ["holo", row["pdb"]]
+                    and all(p.isalnum() for p in sid.split(":"))
+                    and row["identity"]["pdb_id"] == row["pdb"]
+                    and row.get("source_uri")
+                    and row.get("system_uri"),
+                    f"invalid Holo identity at line {number}",
+                )
+                db.execute("INSERT INTO sites VALUES (?)", (sid,))
+                pending.append(row)
+                if len(pending) == 100:
+                    flush()
+            if pending:
+                flush()
+        require(bool(files), "empty roster")
+        durable_json(
+            stage / "freeze.json",
+            dict(
+                files=files,
+                catalog=str(catalog.resolve()),
+                catalog_size_bytes=info.st_size,
+                catalog_mtime_ns=info.st_mtime_ns,
+                source_sha256=source_digest.hexdigest(),
+            ),
+        )
+        stage.rename(target)
+
+
+def sealed(run):
+    close = read_json(run / "dispatch_closeout.json")
+    require(close["screen"]["state"] == "screened", "incomplete dispatch")
+    for name, digest in close["files"].items():
+        require(sha(run / name) == digest, f"seal changed: {name}")
+    reg = read_json(run / "dispatch_registration.json")
+    for name, digest in reg["inputs"].items():
+        require(sha(run / name) == digest, f"registered input changed: {name}")
+    samples = {v["id"]: v for v in read_json(run / "samples.json")}
+    sites = {
+        v["system_id"]: v
+        for v in read_json(run / "dispatch_consumer_index.json")["sites"]
+    }
+    require(samples.keys() == sites.keys(), "roster and engineering index differ")
+    return samples, sites
+
+
+def selector(row):
+    return {k: row[k] for k in ("system_id", "candidate", "copy", "pair_sha256")}
+
+
+def review(run, scorer_file, expected_sha, destination):
+    started = time.monotonic()
+    require(sha(scorer_file) == expected_sha, "independent scorer fingerprint differs")
+    samples, sites = sealed(run)
+    policy = current_decisions(run, required=True)
+    sys.path.insert(0, str(scorer_file.resolve().parent))
+    spec = importlib.util.spec_from_file_location("aphcp_bound_review", scorer_file)
+    scorer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scorer)
+    results, counts, pairs = [], dict.fromkeys(sites, 0), dict.fromkeys(sites, 0)
+    for path in sorted(run.glob("by_site/*/deliveries/*.verified.json")):
+        raw = read_json(path)
+        if readback_pending(path, raw):
+            continue
+        sid, candidate = raw["system_id"], raw["pdb"]
+        require(
+            path.parent.parent.name == sid.replace(":", "_")
+            and path.name == candidate + ".verified.json",
+            "receipt path mismatch",
+        )
+        sample = samples[sid]
+        subject = dict(
+            holo_identity=sample["identity"],
+            source_mmcif=dict(
+                path=sample["source_uri"], sha256=sample["identity"]["source_sha256"]
+            ),
+        )
+        records = policy.receipt(raw)["records"]
+        if records:
+            require(
+                sha(Path(sample["source_uri"])) == subject["source_mmcif"]["sha256"],
+                "Holo original changed",
+            )
+            pairs[sid] += 1
+        digest = sha(path)
+        for rec in records:
+            require(
+                rec["holo_identity"] == sample["identity"]
+                and rec["system_id"] == sid
+                and rec["candidate"] == candidate,
+                "record identity mismatch",
+            )
+            require(
+                sha(Path(rec["apo_original"]["path"])) == rec["apo_original"]["sha256"],
+                "Apo original changed",
+            )
+            flags = ["all_copies"]
+            if rec.get("peripheral_surface_check_required"):
+                flags.append("peripheral_surface")
+            try:
+                result = scorer.decide(subject, rec, flags)
+            except (ValueError, KeyError, IndexError, ArithmeticError) as error:
+                result = dict(
+                    status="unresolved_independent_measurement",
+                    reason=f"{type(error).__name__}: {error}",
+                )
+            results.append(
+                dict(
+                    system_id=sid,
+                    candidate=candidate,
+                    copy=rec["apo_observation"],
+                    pair_sha256=digest,
+                    verdict=result,
+                )
+            )
+            counts[sid] += 1
+    require(
+        all(
+            (counts[k], pairs[k]) == (s["qualified_copies"], s["qualified_pairs"])
+            for k, s in sites.items()
+        ),
+        "copy inventory mismatch",
+    )
+    receipt = dict(
+        schema=1,
+        dispatch_sha256=sha(run / "dispatch_closeout.json"),
+        scorer_sha256=expected_sha,
+        records=results,
+    )
+    # Independent numerical libraries return NumPy scalars.
+    receipt = json.loads(
+        json.dumps(receipt, default=lambda v: v.item(), allow_nan=False)
+    )
+    if destination.exists():
+        require(
+            read_json(destination) == receipt, "choose a new independent review output"
+        )
+    else:
+        durable_json(destination, receipt)
+    return dict(
+        review_sha256=sha(destination),
+        copies=len(results),
+        review_seconds=round(time.monotonic() - started, 2),
+    )
+
+
+def release(run, feedback, expected_sha, previous=None):
+    with writer_lock(run / ".dispatch.lock"), writer_lock(run / ".release.lock"):
+        samples, _ = sealed(run)
+        require(sha(feedback) == expected_sha, "review fingerprint differs")
+        data = read_json(feedback)
+        require(
+            data["schema"] == 1
+            and data["dispatch_sha256"] == sha(run / "dispatch_closeout.json"),
+            "foreign review",
+        )
+        pointer = run / "current_consumption.json"
+        last = read_json(pointer) if pointer.exists() else {}
+        if last.get("review_sha256") == expected_sha:
+            view, policy = current_consumer(run)
+            index = current_index(view, policy, require_independent=True)
+            require(
+                index == read_json(view / "qualified_index.json"),
+                "published qualification changed",
+            )
+            return summary(index)
+        require(
+            (sha(pointer) if pointer.exists() else None) == previous,
+            "current review changed; pin --previous-pointer for replacement",
+        )
+        doc = read_json(run / "use_decisions.json")
+        base = current_decisions(run, required=True)
+        positives = []
+        seen = set()
+        rules = list(doc["decisions"])
+        for row in data["records"]:
+            sel = selector(row)
+            key = json.dumps(sel, sort_keys=True)
+            require(key not in seen, "duplicate independent selector")
+            seen.add(key)
+            sid, pdb = sel["system_id"], sel["candidate"]
+            require(
+                sid in samples and len(pdb) == 4 and pdb.isalnum(),
+                "foreign observation",
+            )
+            path = (
+                run
+                / "by_site"
+                / sid.replace(":", "_")
+                / "deliveries"
+                / (pdb + ".verified.json")
+            )
+            require(sha(path) == sel["pair_sha256"], "pair receipt changed")
+            raw = read_json(path)
+            require(
+                not readback_pending(path, raw)
+                and raw["system_id"] == sid
+                and raw["pdb"] == pdb,
+                "invalid source receipt",
+            )
+            (rec,) = [
+                r
+                for r in base.receipt(raw)["records"]
+                if r["apo_observation"] == sel["copy"]
+            ]
+            status = row["verdict"]["status"]
+            if status == "credible_structural_empty_site":
+                positives.append(sel)
+            else:
+                rules.append(
+                    dict(
+                        system_id=sid,
+                        holo=holo_key(rec["holo_identity"]),
+                        apo=apo_key(pdb, rec["apo_original"], sel["copy"]),
+                        use="EMPTY_SITE_APO",
+                        status="EXCLUDED"
+                        if status.startswith("wrong_")
+                        else "HOLD_INDEPENDENT_REVIEW",
+                        reason=status,
+                        effective_utc="1970-01-01T00:00:00+00:00",
+                        evidence={"sha256": expected_sha},
+                    )
+                )
+        require(
+            len(seen)
+            == sum(
+                v["qualified_copies"]
+                for v in read_json(run / "dispatch_consumer_index.json")["sites"]
+            ),
+            "incomplete review",
+        )
+        # The staging name is invisible to current_consumer until a complete view is ready.
+        version = "ordinary-independent-" + expected_sha
+        name = "current_consumption_v" + expected_sha
+        final = run / name
+        with tempfile.TemporaryDirectory(dir=run) as tmp:
+            view = Path(tmp) / "view"
+            view.mkdir()
+            for leaf in ("by_site", "discovery_outcomes.json"):
+                (view / leaf).symlink_to(run / leaf)
+            durable_json(
+                view / "use_decisions.json",
+                dict(
+                    doc,
+                    version=version,
+                    decisions=rules,
+                    independent_apo_qualification=dict(
+                        version=version,
+                        review_sha256=expected_sha,
+                        observations=positives,
+                    ),
+                ),
+            )
+            binding = dict(version=version, sha256=sha(view / "use_decisions.json"))
+            durable_json(
+                view / "run.json",
+                dict(read_json(run / "run.json"), use_decisions=binding),
+            )
+            policy = current_decisions(view, expected=binding, required=True)
+            index = current_index(view, policy, require_independent=True)
+            require(
+                index["sites"] == current_index(view, policy)["sites"]
+                and summary(index)["copies"] == len(positives),
+                "qualification readback differs",
+            )
+            for site in index["sites"]:
+                if site["first"]:
+                    site["first"]["receipt"] = str(
+                        final / Path(site["first"]["receipt"]).relative_to(view)
+                    )
+            close = read_json(run / "dispatch_closeout.json")
+            admissions = read_json(run / "holo_admission.json")["sites"]
+            ledger = []
+            for site in index["sites"]:
+                sid = site["system_id"]
+                admission = admissions[sid]
+                discovery = close["discovery"][sid]
+                by_site = close["by_site"][sid]
+                state = (
+                    "QUALIFIED_COMPLETE"
+                    if site["first"]
+                    else "INDEPENDENT_HOLD"
+                    if site.get("withheld")
+                    else admission["status"]
+                    if admission["status"] != "READY_FOR_DISCOVERY"
+                    else "TECHNICAL_CONTINUATION"
+                    if by_site["technical"]
+                    else "CANDIDATE_BUDGET"
+                    if discovery.get("candidate_budget_omitted")
+                    else discovery["status"]
+                    if not by_site["measurements"]
+                    else "NO_QUALIFIED_MEASURED_COPY"
+                )
+                ledger.append(
+                    dict(
+                        system_id=sid,
+                        state=state,
+                        admission=admission["status"],
+                        scope_reasons=admission["reasons"],
+                        discovery=discovery["status"],
+                        budget_omitted=len(
+                            discovery.get("candidate_budget_omitted", [])
+                        ),
+                        technical_relations=len(by_site["technical"]),
+                        program_measurements=len(by_site["measurements"]),
+                        qualified_pairs=site["qualified_pairs"],
+                        qualified_copies=site["qualified_copies"],
+                    )
+                )
+            durable_json(view / "site_outcomes.json", ledger)
+            durable_json(view / "qualified_index.json", index)
+            if final.exists():
+                require(
+                    sha(final / "qualified_index.json")
+                    == sha(view / "qualified_index.json")
+                    and sha(final / "use_decisions.json") == binding["sha256"],
+                    "conflicting prior view",
+                )
+            else:
+                view.rename(final)
+        old_names = set(last.get("supersedes", []))
+        old_names.add(run.name)
+        if last:
+            old_names.add(Path(last["current_consumption_root"]).name)
+        durable_json(
+            pointer,
+            dict(
+                current_consumption_root=str(final),
+                policy=binding,
+                review_sha256=expected_sha,
+                supersedes=sorted(old_names),
+            ),
+        )
+        target, policy = current_consumer(run)
+        require(
+            current_index(target, policy, require_independent=True) == index,
+            "live index mismatch",
+        )
+        return summary(index)
+
+
+def summary(index):
+    sites = index["sites"]
+    return dict(
+        sites=len(sites),
+        firsts=sum(bool(v["first"]) for v in sites),
+        pairs=sum(v["qualified_pairs"] for v in sites),
+        copies=sum(v["qualified_copies"] for v in sites),
+    )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    commands = p.add_subparsers(dest="mode", required=True)
+    c = commands.add_parser("check")
+    c.add_argument("freeze", type=Path)
+    c.add_argument("batch")
+    c.add_argument("policy", type=Path)
+    f = commands.add_parser("freeze")
+    f.add_argument("jsonl", type=Path)
+    f.add_argument("catalog", type=Path)
+    f.add_argument("directory", type=Path)
+    q = commands.add_parser("review")
+    q.add_argument("run", type=Path)
+    q.add_argument("scorer", type=Path)
+    q.add_argument("scorer_sha256")
+    q.add_argument("output", type=Path)
+    r = commands.add_parser("release")
+    r.add_argument("run", type=Path)
+    r.add_argument("review", type=Path)
+    r.add_argument("review_sha256")
+    r.add_argument("--previous-pointer")
+    x = commands.add_parser("consume")
+    x.add_argument("run", type=Path)
+    x.add_argument("--locator", type=Path)
+    a = p.parse_args()
+    if a.mode == "check":
+        require(
+            re.fullmatch(r"smoke|natural_(?:0[1-9]|10)|part_[0-9]{6}", a.batch),
+            "invalid batch",
+        )
+        manifest = read_json(a.freeze)
+        file = a.freeze.parent / (a.batch + ".json")
+        data = read_json(file)
+        require(
+            sha(file) == manifest["files"][file.name]
+            and 1 <= len(data) <= 100
+            and len({r["id"] for r in data}) == len(data),
+            "invalid frozen roster",
+        )
+        stat = Path(manifest["catalog"]).stat()
+        require(
+            (stat.st_size, stat.st_mtime_ns)
+            == (manifest["catalog_size_bytes"], manifest["catalog_mtime_ns"]),
+            "catalog changed",
+        )
+        from apo_c_use_decisions import UseDecisions
+
+        doc = read_json(a.policy)
+        UseDecisions(doc, binding={"version": doc["version"], "sha256": sha(a.policy)})
+        print(
+            json.dumps(
+                dict(
+                    batch=a.batch,
+                    sites=len(data),
+                    roster_sha256=sha(file),
+                    policy_sha256=sha(a.policy),
+                )
+            )
+        )
+        return
+    if a.mode == "freeze":
+        freeze(a.jsonl, a.catalog, a.directory)
+        return
+    run = a.run.resolve(strict=True)
+    if a.mode == "review":
+        result = review(run, a.scorer, a.scorer_sha256, a.output)
+    elif a.mode == "release":
+        result = release(run, a.review, a.review_sha256, a.previous_pointer)
+    else:
+        view, policy = current_consumer(run)
+        require(
+            bool(policy.independent_version), "no independent release is registered"
+        )
+        result = (
+            controlled_locator(
+                run, read_json(a.locator), policy, require_independent=True
+            )
+            if a.locator
+            else current_index(view, policy, require_independent=True)
+        )
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

@@ -45,10 +45,11 @@ def assembly_instances(structure, assembly_id, model, *, include_water=False):
     return instances
 
 
-def connection_edges(block):
+def connection_edges(block, *, kinds=frozenset({'covale', 'disulf', 'metalc'})):
     cat = block.get_mmcif_category('_struct_conn.')
     for i, kind in enumerate(cat.get('conn_type_id', [])):
-        if kind not in {'covale', 'disulf', 'metalc'}:
+        kind = str(kind).lower()
+        if kind not in kinds:
             continue
         def value(key):
             return cat[key][i] if key in cat else None

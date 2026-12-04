@@ -22,6 +22,18 @@ from apo_c_pilot import now, read_json, sha, write_json
 from holo_source_mapping import assembly_instances, connection_edges
 
 
+COVALENT_MODIFICATIONS = frozenset({'covale', 'covale_base', 'covale_phosphate', 'covale_sugar', 'modres'})
+COVALENT_CONNECTIONS = COVALENT_MODIFICATIONS | {'disulf'}
+
+
+def apo_connection_edges(block):
+    return connection_edges(block, kinds=COVALENT_CONNECTIONS | {'metalc'})
+
+
+def external_covalent_edges(edges):
+    return [e for e in edges if e['kind'] in COVALENT_CONNECTIONS and sum(e['target_endpoint_membership']) == 1]
+
+
 def positive_heavy(residue, operator):
     out = []
     for atom in residue:
@@ -89,7 +101,7 @@ def connections_for_target(block, identity):
         return (str(end.get('label_asym')), str(end.get('auth_asym')),
                 str(end.get('auth_seq')) + suffix, str(end.get('ccd')))
     edges = []
-    for edge in connection_edges(block):
+    for edge in apo_connection_edges(block):
         membership = [key(end) in target for end in edge['ends']]
         if any(membership):
             edges.append(edge | {'target_endpoint_membership': membership})
@@ -338,8 +350,7 @@ def inspect_single(entry, out):
                           'readback_atoms': gemmi.read_structure(str(out / name))[0].count_atom_sites()}
                    for name in ['holo_system.cif', 'candidate_assembly.cif']}
     edges = connections_for_target(hb, sample['identity'])
-    external_covalent = [edge for edge in edges if edge['kind'] == 'covale'
-                         and sum(edge['target_endpoint_membership']) == 1]
+    external_covalent = external_covalent_edges(edges)
     return {'case': entry['id'], 'system_id': sample['id'], 'holo_status': sample['holo_status'],
             'research_scope_extension': entry.get('research_scope_extension'),
             'holo_identity': sample['identity'], 'holo_qc': sample['qc'],

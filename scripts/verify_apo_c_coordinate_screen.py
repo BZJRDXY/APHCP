@@ -10,6 +10,7 @@ import apo_c_autopilot as auto
 import gemmi
 import numpy as np
 from apo_c_coordinate_screen import prepare, rank_sites
+from apo_c_discovery_routes import routed_entity_proof
 from apo_c_holo_reference import HoloReferenceFileError, check_reference_file, resolve_holo_reference
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_copy_route import ROUTE, readback_clearance
@@ -554,6 +555,18 @@ def _native_receipt(root, sid, p):
         if e['sequence_alignment'].get('native_end_evidence'):
             if not verify_native_end_reconciliation(case, holo, original['path'], e, o):
                 raise DeliveryGeometryRejected(f'deposited termini differ on readback: {h} {p}')
+        route = query(root, sid)
+        if "entity_route_basis" in route:
+            block = gemmi.cif.read(original["path"]).sole_block()
+            if str(cp["entity"])!=str(e["entity_id"]) or (o["label_asym"],str(e["entity_id"])) not in {
+                    tuple(row) for row in block.find("_struct_asym.",["id","entity_id"])}:
+                raise DeliveryGeometryRejected("frozen entity route refers to a different physical chain")
+            proof, current_route = routed_entity_proof(root,route,holo,prepared,block,p,e,o,cached_only=True)
+            if (current_route != cp.get("entity_identity_route") or current_route != o.get("entity_identity_route")
+                    or proof != o.get("deposited_identity_proof")
+                    or ("accession" not in current_route["bases"] and not proof)):
+                raise DeliveryGeometryRejected("frozen entity identity evidence differs on original readback")
+            v["entity_identity_route"] = current_route
         if o.get('deposited_identity_proof'):
             if not readback_construct(case, holo, v['apo_original']['path'], o, o['deposited_identity_proof'], run=root):
                 raise DeliveryGeometryRejected(f'construct identity differs on readback: {h} {p}')

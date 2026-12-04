@@ -66,6 +66,14 @@ def apo_key(pdb, original, observation):
     return key
 
 
+def independent_observation_key(system_id, candidate, observation, pair_sha256):
+    return system_id, candidate, json.dumps(observation, sort_keys=True, separators=(",", ":")), pair_sha256
+
+
+def valid_sha256(checksum):
+    return isinstance(checksum, str) and len(checksum) == 64 and all(c in "0123456789abcdef" for c in checksum)
+
+
 class UseDecisions:
     def __init__(self, document=None, binding=None):
         self.binding = binding
@@ -74,11 +82,33 @@ class UseDecisions:
         self.facts = ()
         self.experiment_conflicts = ()
         self.neighborhood_required = False
+        self.independent_version = None
+        self.independent_evidence_sha256 = None
+        self.independent_positive = set()
         if document is None:
             return
         if document["schema_version"] != 1 or not document["version"]:
             raise ValueError("invalid Apo use decisions version")
         self.version = document["version"]
+        independent = document.get("independent_apo_qualification")
+        if independent is not None:
+            if (binding is None or set(independent) != {"version", "review_sha256", "observations"}
+                    or not isinstance(independent["version"], str) or not independent["version"]
+                    or not valid_sha256(independent["review_sha256"])
+                    or not isinstance(independent["observations"], list)):
+                raise ValueError("invalid independent Apo approval registry")
+            self.independent_version = independent["version"]
+            self.independent_evidence_sha256 = independent["review_sha256"]
+            for selection in independent["observations"]:
+                if (set(selection) != {"system_id", "candidate", "copy", "pair_sha256"}
+                        or not valid_sha256(selection["pair_sha256"]) or not isinstance(selection["copy"], dict)
+                        or not {"assembly", "model", "instance"} <= selection["copy"].keys()):
+                    raise ValueError("invalid independent Apo approval observation")
+                key = independent_observation_key(selection["system_id"], selection["candidate"],
+                                                  selection["copy"], selection["pair_sha256"])
+                if key in self.independent_positive:
+                    raise ValueError("repeated independent Apo approval observation")
+                self.independent_positive.add(key)
         guards = document.get("site_guards", {})
         if guards.get("neighborhood") not in (None, NEIGHBORHOOD_VERSION):
             raise ValueError("unknown neighborhood evidence version")
@@ -106,6 +136,26 @@ class UseDecisions:
                     or (status == "HOLD_INDEPENDENT_REVIEW" and not rule.get("evidence"))):
                 raise ValueError("invalid Apo use decision")
             self.rules.setdefault(rule["system_id"], []).append(rule)
+
+    def independent_qualification(self, record, pair_sha256):
+        key = independent_observation_key(record["system_id"], record["candidate"],
+                                          record["apo_observation"], pair_sha256)
+        return {
+            "status": "APPROVED" if key in self.independent_positive else "NO_EXACT_APPROVAL",
+            "evidence_version": self.independent_version,
+            "review_sha256": self.independent_evidence_sha256,
+        }
+
+    def independently_reviewed_receipt(self, raw, pair_sha256):
+        receipt = self.receipt(raw)
+        for record in receipt["use_observations"]:
+            record["independent_qualification"] = qualification = self.independent_qualification(record, pair_sha256)
+            if qualification["status"] != "APPROVED" and record["empty_site_use"]["status"] == "ELIGIBLE":
+                record["empty_site_use"] = record["empty_site_use"] | {
+                    "status": "HOLD_INDEPENDENT_APPROVAL_REQUIRED", "reason": "NO_EXACT_INDEPENDENT_APPROVAL",
+                }
+        receipt["records"] = [r for r in receipt["use_observations"] if r["empty_site_use"]["status"] == "ELIGIBLE"]
+        return receipt
 
     def decide(self, sid, identity, candidate=None):
         matching = []
@@ -345,12 +395,17 @@ def stored_receipt(root, sid, pdb):
     return raw
 
 
-def verified_view(root, sid, pdb):
+def verified_view(root, sid, pdb, *, require_independent=False):
     target, policy = current_consumer(root)
-    raw=stored_receipt(target,sid,pdb)
     path=target / "by_site" / sid.replace(":","_") / "deliveries" / (pdb + ".verified.json")
+    content = path.read_bytes()
+    raw = json.loads(content)
+    if (raw["system_id"], raw["pdb"]) != (sid, pdb):
+        raise ValueError("stored Apo receipt belongs to another observation")
     if readback_pending(path,raw):
         raise UsePolicyError("PAIR_READBACK_RETRYABLE",path)
+    if require_independent:
+        return policy.independently_reviewed_receipt(raw, hashlib.sha256(content).hexdigest())
     return policy.receipt(raw)
 
 
@@ -360,21 +415,23 @@ def resolve_publication(root):
 
 
 
-def live_index(root):
+def live_index(root, *, require_independent=False):
     target, policy = resolve_publication(root)
-    return current_index(target, policy)
+    return current_index(target, policy, require_independent=require_independent)
 
 
 
-def current_index(root, decisions):
+def current_index(root, decisions, *, require_independent=False):
     """Rebuild at the explicitly supplied version. Normal use resolves live_index first."""
     sites = {sid: {"system_id": sid, "first": None, "qualified_pairs": 0, "qualified_copies": 0}
              for sid in read_json(root / "discovery_outcomes.json")}
     for path in sorted(root.glob("by_site/*/deliveries/*.verified.json")):
-        raw = read_json(path)
+        content = path.read_bytes()
+        raw = json.loads(content)
         if readback_pending(path,raw):
             continue
-        receipt = decisions.receipt(raw)
+        receipt = (decisions.independently_reviewed_receipt(raw, hashlib.sha256(content).hexdigest())
+                   if require_independent else decisions.receipt(raw))
         row = sites[raw["system_id"]]
         for record in receipt["use_observations"]:
             decision = record["empty_site_use"]
@@ -391,18 +448,31 @@ def current_index(root, decisions):
         if previous is None or (stamp["historical_verified_utc"], stamp["pdb"]) < (
                 previous["historical_verified_utc"], previous["pdb"]):
             row["first"] = stamp
-    return {"use_evidence_version": decisions.version, "use_evidence_binding": decisions.binding,
-            "sites": list(sites.values())}
+    index = {"use_evidence_version": decisions.version, "use_evidence_binding": decisions.binding,
+             "sites": list(sites.values())}
+    if require_independent:
+        index["independent_qualification"] = {"required": True, "evidence_version": decisions.independent_version,
+                                               "review_sha256": decisions.independent_evidence_sha256}
+    return index
 
 
-def controlled_record(legacy_receipt, observation, decisions):
+def controlled_record(legacy_receipt, observation, decisions, *, require_independent=False):
     """Resolve a verified copy before opening any derived asset."""
     if (len(legacy_receipt.parents) >= 4 and legacy_receipt.parent.name == "deliveries"
             and legacy_receipt.parents[2].name == "by_site"):
         root = legacy_receipt.parents[3]
         target, decisions = current_consumer(root, decisions)
         legacy_receipt = target / legacy_receipt.relative_to(root)
-    return _controlled_record(read_json(legacy_receipt), observation, decisions, legacy_receipt)
+    content = legacy_receipt.read_bytes()
+    record = _controlled_record(json.loads(content), observation, decisions, legacy_receipt)
+    return require_independent_approval(record, decisions, content) if require_independent else record
+
+
+def require_independent_approval(record, decisions, receipt_content):
+    qualification = decisions.independent_qualification(record, hashlib.sha256(receipt_content).hexdigest())
+    if qualification["status"] != "APPROVED":
+        raise ValueError("HOLD_INDEPENDENT_APPROVAL_REQUIRED: NO_EXACT_INDEPENDENT_APPROVAL")
+    return record | {"independent_qualification": qualification}
 
 
 def _controlled_record(raw, observation, decisions, source):
@@ -420,7 +490,7 @@ def _controlled_record(raw, observation, decisions, source):
     return record
 
 
-def controlled_locator(root, selection, decisions):
+def controlled_locator(root, selection, decisions, *, require_independent=False):
     """Revalidate the retained MFD selection before opening any derived input."""
     root, decisions = current_consumer(root, decisions)
     parts = selection["system_id"].split(":")
@@ -435,13 +505,15 @@ def controlled_locator(root, selection, decisions):
     record = _controlled_record(json.loads(content), selection["copy"], decisions, path)
     if record["system_id"] != selection["system_id"] or record["candidate"] != pdb:
         raise ValueError("retained MFD receipt belongs to another observation")
-    return record
+    return require_independent_approval(record, decisions, content) if require_independent else record
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--decisions", type=Path)
+    parser.add_argument("--require-independent-approval", action="store_true",
+                        help="require current eligibility and an independently approved exact observation")
     parser.add_argument("--historical-index",action="store_true",
                         help="report frozen research history under the explicitly registered Run policy")
     parser.add_argument("--binding", type=Path, help="Frozen version and SHA-256 for a historical Run")
@@ -464,12 +536,14 @@ def main():
                 raise UsePolicyError("USE_POLICY_INVALID_REGISTRATION", args.binding)
         decisions = current_decisions(args.run, args.decisions, expected=binding, required=True)
         if args.legacy_locator is not None:
-            result = controlled_locator(args.run, args.legacy_locator, decisions)
+            result = controlled_locator(args.run, args.legacy_locator, decisions,
+                                        require_independent=args.require_independent_approval)
         elif args.receipt is not None:
-            result = controlled_record(args.receipt, args.observation, decisions)
+            result = controlled_record(args.receipt, args.observation, decisions,
+                                       require_independent=args.require_independent_approval)
         else:
             root, decisions = (args.run,decisions) if args.historical_index else current_consumer(args.run,decisions)
-            result = current_index(root, decisions)
+            result = current_index(root, decisions, require_independent=args.require_independent_approval)
     except UsePolicyError as error:
         parser.exit(2, json.dumps(error.as_receipt()) + "\n")
     print(json.dumps(result, indent=2))
