@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 
+from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import read_json, sha
 from holo_archive_runtime import durable_json
 
@@ -103,9 +104,11 @@ def history_pdbs(roots, indices, frozen_history=None):
     return seen, inventory, diagnostics
 
 
-def metadata_status(row, status, uri):
-    if status not in ('REGISTERED','REVIEW') or not uri:
+def metadata_status(row, status, uri, observed=None):
+    if status not in ('REGISTERED','REVIEW','OBSERVED') or not uri:
         return "latest_holo_not_registered"
+    if status == 'OBSERVED' and (blockers := observed_blockers(row, observed)):
+        return blockers[0]
     identity, kind = row["identity"], row["type"]
     if len(identity["binding_instances"]) != 1:
         return "necessary_receptor_count"
@@ -127,7 +130,7 @@ def metadata_status(row, status, uri):
     return "ordinary_metadata_eligible"
 
 
-def frame(catalog, past, directory):
+def frame(catalog, past, directory, observed=None):
     db_uri = catalog.as_uri() + "?mode=ro&immutable=1"
     eligible, counts, status_counts = [], Counter(), Counter()
     previous = None
@@ -147,7 +150,9 @@ def frame(catalog, past, directory):
                 data = {}
             if not isinstance(data, dict):
                 data = {}
-            reason = metadata_status(data, status, uri) if {"identity", "type"} <= data.keys() else "metadata_unavailable"
+            reason = metadata_status(data, status, uri, observed) if {"identity", "type"} <= data.keys() else "metadata_unavailable"
+            if status=='OBSERVED' and data.get('system_id') != sid:
+                reason='observed_review_identity_mismatch'
             if reason == "ordinary_metadata_eligible" and pdb in past:
                 reason = "historical_holo_pdb"
             counts[reason] += 1
@@ -200,7 +205,7 @@ def historical_reframe(base_manifest, base, past, root):
     return eligible, counts, base["observed_row_counts"]
 
 
-def materialize_draw(catalog, draw):
+def materialize_draw(catalog, draw, observed=None):
     """Bind the selected rows to their exact records in the same sealed registry."""
     sql=("SELECT pdb_id,status,output_uri,error_message FROM run_item "
          "WHERE object_id=? AND object_type='observation' AND stage='STRUCTURE_OBSERVATION' "
@@ -213,7 +218,8 @@ def materialize_draw(catalog, draw):
             row=json.loads(body)
             identity=row["identity"]
             if ((pdb,identity["revision"])!=(candidate["pdb"],candidate["revision"])
-                    or metadata_status(row,status,uri)!="ordinary_metadata_eligible"):
+                    or (status=='OBSERVED' and row.get('system_id')!=sid)
+                    or metadata_status(row,status,uri,observed)!="ordinary_metadata_eligible"):
                 raise ValueError(f"frozen mother table disagrees with the sealed observation: {sid}")
             observed.append(dict(id=sid,pdb=pdb,split="natural",holo_status=status,qc=row["qc"],
                 identity=identity,system_uri=uri,source_uri=row["files"]["source_mmcif"]["path"],
@@ -244,9 +250,10 @@ def main():
         ranking="ascending SHA256(seed|natural-draw|System), then ascending SHA256(seed|dispatch-order|System)",
         metadata_only=True,planned=1000,smoke_prefix=3,
         base_freeze_sha256=sha(args.base_freeze) if base else None))
-    reuse_frame = base and base.get('role_policy') == 'catalog_annotation_v1'
+    observed, receipt_sha = load_reviews()
+    reuse_frame = base and base.get('role_policy') == 'observed_review_v2' and base.get('observed_review_sha256')==receipt_sha
     rows, reasons, states=(historical_reframe(args.base_freeze,base,past,root)
-                          if reuse_frame else frame(catalog,past,root))
+                          if reuse_frame else frame(catalog,past,root,observed))
     def order(group, row):
         return hashlib.sha256(f"{args.seed}|{group}|{row['id']}".encode()).hexdigest(),row["id"]
     draw=sorted(sorted(rows,key=lambda row:order("natural-draw",row))[:1000],
@@ -254,14 +261,15 @@ def main():
     if len(draw)!=1000:
         raise ValueError("fewer than 1000 eligible distinct Holo sites")
     if reuse_frame:
-        draw=materialize_draw(catalog,draw)
+        draw=materialize_draw(catalog,draw,observed)
     for i in range(10):
         durable_json(root/f"natural_{i+1:02d}.json",draw[i*100:(i+1)*100])
     durable_json(root/"smoke.json",draw[:3])
     catalog_stat=catalog.stat()
     names=("selection_policy.json","history.json","mother_table.jsonl","smoke.json",
            *(f"natural_{i+1:02d}.json" for i in range(10)))
-    summary=dict(catalog=str(catalog),catalog_size_bytes=catalog_stat.st_size,role_policy='catalog_annotation_v1',
+    summary=dict(catalog=str(catalog),catalog_size_bytes=catalog_stat.st_size,role_policy='observed_review_v2',
+        observed_review_sha256=receipt_sha,
         catalog_mtime_ns=catalog_stat.st_mtime_ns,seed=args.seed,
         unique_systems=sum(reasons.values()), metadata_routes=dict(reasons), observed_row_counts=dict(states),
         exclusion_pdbs=len(past), sample_pdbs=len({r["pdb"] for r in draw}), first100_pdbs=len({r["pdb"] for r in draw[:100]}),

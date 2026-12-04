@@ -10,6 +10,7 @@ import sys
 
 from apo_batch_release import require, release, sealed
 from apo_c_natural_roster import QC
+from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
 from apo_c_site_run import site_path, writer_lock
 from apo_c_use_decisions import current_decisions, current_index
@@ -46,7 +47,7 @@ def evidence(name):
     return rows, expected
 
 
-def route(case, db, roles, scopes):
+def route(case, db, roles, scopes, observed=None):
     sid, identity = case['id'], case['identity']
     require(re.fullmatch(r'holo:[A-Za-z0-9]{4}:[A-Za-z0-9]+',sid) and sid.split(':')[1] == case['pdb'], 'invalid System ID')
     row = db.execute("SELECT pdb_id,status,output_uri,error_message FROM run_item WHERE object_id=? "
@@ -55,6 +56,10 @@ def route(case, db, roles, scopes):
         return 'deferred', ['current_catalog_observation_unavailable'], None
     record = json.loads(row[3])
     src = record['files']['source_mmcif']
+    if row[1]=='OBSERVED' and (record.get('system_id')!=sid or case['pdb']!=row[0] or case['system_uri']!=row[2]
+            or identity!=record['identity'] or case['source_uri']!=src['path'] or identity['source_sha256']!=src['sha256']
+            or case['qc']!=record['qc']):
+        return 'deferred',['observed_review_identity_mismatch'],record.get('role')
     require((case['pdb'], case['system_uri'], identity, case['source_uri'], identity['source_sha256'], case['qc']) ==
             (row[0], row[2], record['identity'], src['path'], src['sha256'], record['qc']),
             f'roster differs from frozen catalog: {sid}')
@@ -65,7 +70,9 @@ def route(case, db, roles, scopes):
                     and r.get('basis'), f'unbound Holo evidence: {sid}')
     kind = record.get('type') or {}
     reasons = ['qc_' + k for k in QC if record['qc'].get(k) != 'PASS']
-    if row[1] not in ('REGISTERED', 'REVIEW') or record.get('role') not in ('PASS','REVIEW'):
+    if row[1]=='OBSERVED':
+        reasons.extend(observed_blockers(record, observed))
+    if row[1] not in ('REGISTERED', 'REVIEW', 'OBSERVED') or record.get('role') not in ('PASS','REVIEW'):
         reasons.append('catalog_status_or_role')
     if len(identity['model_scope']) != 1:
         reasons.append('model_scope')
@@ -93,6 +100,12 @@ def route(case, db, roles, scopes):
                 reasons.append('model_scope')
             if [gemmi.cif.as_string(x) for x in block.find_values('_exptl.method')] != ['X-RAY DIFFRACTION']:
                 reasons.append('experiment_method')
+            if row[1]=='OBSERVED' and not reasons:
+                from apo_c_complex_pilot import holo_view
+                view = holo_view(block,structure,structure[0],identity,allow_aligned_register=True)
+                reasons.extend(view[6])
+                if not view[7]['complete'] and not reasons:
+                    reasons.append('incomplete_target_scope')
         except (ValueError, OSError, RuntimeError) as error:
             return 'deferred', ['technical_fixed_holo_evidence_unreadable',str(error)], record.get('role')
     return ('deferred' if reasons else branch), reasons, record.get('role')
@@ -173,6 +186,7 @@ def batch(root, freeze, name):
     require((stat.st_size,stat.st_mtime_ns) == (manifest['catalog_size_bytes'],manifest['catalog_mtime_ns']), 'catalog changed')
     roles, role_sha = evidence('APO_HOLO_ROLES')
     scopes, scope_sha = evidence('APO_HOLO_SCOPES')
+    observed, observed_sha = load_reviews()
     opts = dict(catalog=str(catalog), policy=os.environ['APO_POLICY'], cache=os.environ['APO_CACHE'],
                 pool=os.environ['APO_POOL'], cutoff=os.environ['APO_CACHE_BEFORE'], scorer=os.environ['APO_SCORER'],
                 scorer_sha=os.environ['APO_SCORER_SHA256'], review_python=os.environ['APO_REVIEW_PYTHON'],
@@ -188,7 +202,7 @@ def batch(root, freeze, name):
     routes = {}
     with closing(open_catalog(catalog)) as db:
         for case in cases:
-            branch, reasons, role = route(case, db, roles, scopes)
+            branch, reasons, role = route(case, db, roles, scopes, observed)
             routes[case['id']] = dict(branch=branch, reasons=reasons, holo_ligand_role=role)
     fixed(root / 'mixed_routes.json', routes)
     groups = {key:[c for c in cases if routes[c['id']]['branch'] == key] for key in BRANCHES}
@@ -196,7 +210,7 @@ def batch(root, freeze, name):
     budgets, seconds = partition(opts['cold'], counts), partition(opts['wall'], counts)
     inputs = {n:sha(root / n) for n in ('samples.json','use_decisions.json','mixed_routes.json','run.json')}
     fixed(root / 'dispatch_registration.json', dict(inputs=inputs, options=opts, freeze_sha256=sha(freeze),
-          roster_sha256=sha(roster), role_sha256=role_sha, scope_sha256=scope_sha, cold_by_branch=budgets,
+          roster_sha256=sha(roster), role_sha256=role_sha, scope_sha256=scope_sha, observed_review_sha256=observed_sha, cold_by_branch=budgets,
           seconds_by_branch=seconds, policy_source_sha256=sha(Path(opts['policy'])),
           code={p.name:sha(p) for p in sorted(CODE.glob('*.py'))}, launcher_sha256=sha(CODE/'apo_batch.sh')))
     for key, cohort in groups.items():
