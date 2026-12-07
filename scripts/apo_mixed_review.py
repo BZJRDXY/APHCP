@@ -8,13 +8,15 @@ import json
 from pathlib import Path
 import re
 import time
-from types import ModuleType
+from types import FunctionType, ModuleType
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from apo_batch_release import require, sealed
 from apo_c_complete_site import SCOPE
+from apo_c_complex_pilot import COMPOSITE_SOURCE_EXACT
+from apo_c_discovery_routes import composite_source_taxa
 from apo_c_pilot import read_json, sha
 from apo_c_site_run import site_path
 from apo_c_use_decisions import current_decisions, readback_pending
@@ -150,9 +152,72 @@ def holo_context(sample, science):
         issues.append("required_holo_receptor_contact_scope_differs")
     if external:
         issues.append("external_target_connection_requires_independent_scope")
-    subject = {"identity": identity, "proof": {"holo_required_copies": required}}
+    # Use the same fixed-source crystal survey as the ordinary independent
+    # scorer. A polymeric target is part of the target, not an extra receptor.
+    selected = set(required) | target_copies
+    neighbors = []
+    if science["crystal"](*key, models[0]) is None:
+        issues.append("holo_crystal_scope_unmeasured")
+    else:
+        ignored = [(copy.split(".", 1)[1], units[copy][0]) for copy in sorted(selected)]
+        neighbors = [row for row in science["gather_extra_crystal"](
+            key, models[0], tree.data, ignored) if row["key"][-1] == "Polymer"]
+        if neighbors:
+            issues.append("additional_holo_crystal_scope_unresolved")
+    subject = {"identity": identity, "proof": {"holo_required_copies": required},
+               "holo_crystal_neighbors": neighbors}
     card = {"within_target_connections": links}
     return subject, (None, card, None, (key, fixed, units, atoms, contacts)), issues
+
+
+def composite_identity_evaluator(record, reconstructed, apo, science):
+    """Independently read exact matched monomers and full declared source sets."""
+    evaluate = science["eval_receipt"]
+    claims = [claim for claim in record.get("fallback_chain_identity_proof", ())
+              if claim["identity_evidence"] == COMPOSITE_SOURCE_EXACT]
+    if not claims:
+        return evaluate
+    _, holo, holo_units, _, _ = reconstructed[3]
+    obs = record["apo_observation"]
+    source = record["apo_original"]
+    apo_units = science["units"](source["path"], source["sha256"], source["revision"],
+                                 record["candidate"], str(obs["assembly"]), obs["model"])
+    assignment = dict(obs["required_chain_assignment"])
+    approved = {}
+    used = set()
+    for v in claims:
+        h, c = v["holo_copy"], v["candidate_copy"]
+        if h in used or assignment.get(h) != c:
+            return None
+        used.add(h)
+        entities = []
+        for raw, units, key in ((holo, holo_units, h), (apo, apo_units, c)):
+            actual = {str(residue.entity_id) for _, residue in units[key][1]
+                      if residue.label_seq is not None and residue.entity_id in raw[3]}
+            if len(actual) != 1:
+                return None
+            entities.append(actual.pop())
+        left, right = entities
+        if (left, right) != (v["holo_entity"], v["candidate_entity"]):
+            return None
+        htax, ctax = composite_source_taxa(holo[0], left), composite_source_taxa(apo[0], right)
+        if not htax or htax != ctax or list(htax) != v.get("source_taxa"):
+            return None
+        hpoly, cpoly = science["rawpoly"](holo, left), science["rawpoly"](apo, right)
+        if len(hpoly) < 40 or hpoly != cpoly or any(len(value) != 1 for value in hpoly.values()):
+            return None
+        if holo[4].get(left, set()) != apo[4].get(right, set()):
+            return None
+        approved[(id(holo[0]), left)] = htax
+        approved[(id(apo[0]), right)] = ctax
+
+    def exact_composite_taxon(raw, entity):
+        accession, taxon = science["pair_tax"](raw, entity)
+        return accession, set(approved.get((id(raw[0]), str(entity)), taxon))
+
+    # Use the same guarded scientific evaluator with the independently bound
+    # species sets only for these actual entities inside this one evaluation.
+    return FunctionType(evaluate.__code__, dict(evaluate.__globals__, pair_tax=exact_composite_taxon))
 
 
 def assess_copy(record, raw, science, context):
@@ -171,13 +236,18 @@ def assess_copy(record, raw, science, context):
     apo = science["original"](original["path"], original["sha256"], original["revision"], record["candidate"])
     if apo[2] != {"X-RAY DIFFRACTION"} or len(apo[1]) != 1:
         return {"status": "hold_independent_review", "reason": "candidate_method_or_model_requires_specialized_review"}
-    verdict = science["eval_receipt"](subject, reconstructed, record, record, raw)
+    evaluate = composite_identity_evaluator(record, reconstructed, apo, science)
+    if evaluate is None:
+        return {"status": "hold_independent_review", "reason": "composite_source_identity_not_reproduced"}
+    verdict = evaluate(subject, reconstructed, record, record, raw)
     status = verdict["status"]
     if status == "confirmed_occupied":
         return dict(verdict, status="wrong_competitive_occupancy", scorer_status=status)
     if issues:
         return dict(verdict, status="hold_independent_review", scorer_status=status,
-                    flags=sorted(set([*verdict.get("flags", ()), *issues])))
+                    flags=sorted(set([*verdict.get("flags", ()), *issues])),
+                    **({"holo_crystal_neighbors": subject["holo_crystal_neighbors"]}
+                       if subject.get("holo_crystal_neighbors") else {}))
     if status == "supported":
         return dict(verdict, status="credible_structural_empty_site", scorer_status=status)
     if status == "hold_independent_review":

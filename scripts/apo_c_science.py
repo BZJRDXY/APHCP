@@ -809,10 +809,15 @@ def corroborated_site_mapping(holo, holo_block, candidate_block, observation, ac
     return {label: inverse[position] for label, position in h_positions.items() if position in inverse}
 
 
-def compare_deposited_site_variant(holo, hblock, cblock, hs, cs, entity, obs, comparison):
+def compare_deposited_site_variant(holo, hblock, cblock, hs, cs, entity, obs, comparison, *, trace=None):
     """Accept position-specific structural comparability with fully measured local support."""
-    if comparison["status"]!="UNRESOLVED" or len(entity.get("common_uniprot",()))!=1:
+    def hold(reason, **evidence):
+        if trace is not None:
+            trace.update(reason=reason, **evidence)
         return None
+
+    if comparison["status"]!="UNRESOLVED" or len(entity.get("common_uniprot",()))!=1:
+        return hold("COMMON_ACCESSION_UNRESOLVED")
     ref,=entity["common_uniprot"]
     hi=assembly_instances(hs,holo["identity"]["assembly"],hs[0],include_water=True)
     ci=assembly_instances(cs,obs["assembly"],cs[0],include_water=True)
@@ -821,51 +826,64 @@ def compare_deposited_site_variant(holo, hblock, cblock, hs, cs, entity, obs, co
     co,_,crows=ci[ck]
     ha = {a for a,r in hrows if r.entity_type==gemmi.EntityType.Polymer}
     if len(ha)!=1:
-        return None
+        return hold("HOLO_AUTHOR_CHAIN_UNRESOLVED")
     href=reference_positions(hblock,ref,next(iter(ha)))
     cref=reference_positions(cblock,ref,obs["author_chain"])
     site=obs["mapped_site"]
     register={r["holo_label_seq"]:r["candidate_label_seq"] for r in site
               if r.get("same_residue_component") and not r.get("missing_relative_holo_heavy_atoms")}
     if len(register)!=len(site) or any(i not in href or href[i]!=cref.get(j) for i,j in register.items()):
-        return None
+        return hold("SITE_REFERENCE_REGISTER_UNRESOLVED")
     sh,sc=residue_index(hrows),residue_index(crows)
     hra={a: a0 for a,a0 in href.items() if a in sh}
     cra={a0: a for a,a0 in cref.items() if a in sc}
-    if len(cra)!=len({p for p in cref if p in sc}):
-        return None
+    if len(cra)!=sum(label in sc for label in cref):
+        return hold("CANDIDATE_REFERENCE_REGISTER_NOT_UNIQUE")
     difference=[set(comparison.get("unaligned_holo_positions",())),set(comparison.get("unaligned_candidate_positions",()))]
     for change in comparison.get("substitutions",()):
         difference[0].add(change["holo_label_seq"])
         difference[1].add(change["candidate_label_seq"])
-    if not all(end_segments_only(list(comparison.get(f"unaligned_{name}_positions",())),
-                                 entity["sequence_alignment"][field])
-               for name,field in (("holo","query_length"),("candidate","candidate_length"))):
-        return None
-    def assess(rows, operator, system, selected, pocket, changed):
+    for side, field in (("holo", "query_length"), ("candidate", "candidate_length")):
+        changed = list(comparison.get(f"unaligned_{side}_positions", ()))
+        if not end_segments_only(changed, entity["sequence_alignment"][field]):
+            return hold("INTERNAL_UNALIGNED_REGION_REQUIRES_EVIDENCE", side=side, label_seq=sorted(changed))
+
+    def assess(rows, operator, system, selected, pocket, changed, side):
         p=np.array([a["xyz"] for i in pocket for a in positive_heavy(rows[i][1],operator)])
-        if len(p)<3 or any(i not in rows or not positive_heavy(rows[i][1],operator) for i in changed):
-            return None
+        if len(p)<3:
+            return hold("POCKET_SUPPORT_NOT_OBSERVED", side=side)
+        unseen = sorted(i for i in changed if i not in rows or not positive_heavy(rows[i][1],operator))
+        if unseen:
+            return hold("CHANGED_POSITIONS_NOT_OBSERVED", side=side, label_seq=unseen)
         tree=cKDTree(p)
         support={i for i,(_,r) in rows.items() if (a:=positive_heavy(r,operator)) and
                  min(tree.query([x["xyz"] for x in a])[0])<=6}
         if support&changed:
-            return None
-        satellites=[a["xyz"] for k,(op,label,z) in system.items() if k!=selected for _,r in z
-                    if r.entity_type==gemmi.EntityType.Polymer for a in positive_heavy(r,op)
-                    if min(tree.query(a["xyz"])[0],6)<6]
-        interface=cKDTree(satellites) if satellites else None
-        if interface and any(min(interface.query([a["xyz"] for a in positive_heavy(rows[i][1],operator)])[0])<=4
-                             for i in changed):
-            return None
+            return hold("CHANGED_POSITIONS_CONTACT_LOCAL_SUPPORT", side=side, label_seq=sorted(support & changed))
+        if changed:
+            changed_atoms = [a["xyz"] for i in changed for a in positive_heavy(rows[i][1], operator)]
+            for key, (op, _, members) in system.items():
+                if key == selected:
+                    continue
+                xyz = np.asarray([a["xyz"] for _, r in members if r.entity_type == gemmi.EntityType.Polymer
+                                  for a in positive_heavy(r, op)])
+                if not len(xyz):
+                    continue
+                near = xyz[tree.query(xyz)[0] < 6]
+                if len(near) and min(cKDTree(near).query(changed_atoms)[0]) <= 4:
+                    return hold("CHANGED_POSITIONS_CONTACT_ASSEMBLY_INTERFACE", side=side)
         return support
-    near_h=assess(sh,ho,hi,hk,set(register),difference[0])
-    near_c=assess(sc,co,ci,ck,set(register.values()),difference[1])
-    if near_h is None or near_c is None or any(p not in hra or hra[p] not in cra for p in near_h):
+    near_h=assess(sh,ho,hi,hk,set(register),difference[0],"holo")
+    if near_h is None:
         return None
+    near_c=assess(sc,co,ci,ck,set(register.values()),difference[1],"candidate")
+    if near_c is None:
+        return None
+    if any(p not in hra or hra[p] not in cra for p in near_h):
+        return hold("HOLO_SUPPORT_REFERENCE_REGISTER_UNRESOLVED")
     inverse_h={canonical:p for p,canonical in hra.items()}
     if len(inverse_h)!=len(hra) or any(p not in cref or cref[p] not in inverse_h for p in near_c):
-        return None
+        return hold("CANDIDATE_SUPPORT_REFERENCE_REGISTER_UNRESOLVED")
     support={(i,cra[hra[i]]) for i in near_h}|{(inverse_h[cref[j]],j) for j in near_c}
     witness=[]
     holo_ca,candidate_ca=[],[]
@@ -874,20 +892,20 @@ def compare_deposited_site_variant(holo, hblock, cblock, hs, cs, entity, obs, co
         ah={a["name"] for a in positive_heavy(h,ho) if not a["altloc"]}
         ac={a["name"] for a in positive_heavy(c,co) if not a["altloc"]}
         if h.name!=c.name or not ah or not ah<=ac:
-            return None
+            return hold("LOCAL_SUPPORT_ATOM_CORRESPONDENCE_UNRESOLVED", holo_label_seq=i, candidate_label_seq=j)
         hx,cx=ca(h,ho),ca(c,co)
         if hx is not None and cx is not None:
             holo_ca.append(hx)
             candidate_ca.append(cx)
         witness.append([i,j])
     if len(holo_ca)<4:
-        return None
+        return hold("LOCAL_SUPPORT_CA_ANCHORS_INSUFFICIENT")
     h,c=np.asarray(holo_ca),np.asarray(candidate_ca)
     if min(np.linalg.matrix_rank(a-a.mean(axis=0)) for a in (h,c))<2:
-        return None
+        return hold("LOCAL_SUPPORT_CA_ANCHORS_DEGENERATE")
     rot,trans,rms=align_coordinates(h,c)
     if rms>1.5 or max(np.linalg.norm(h@rot+trans-c,axis=1))>2:
-        return None
+        return hold("LOCAL_SUPPORT_FIT_UNSTABLE")
     return comparison | {"status":"DEPOSITED_VARIANT_WITH_OBSERVED_SITE_SUPPORT","variant_accession":ref,
                          "support_pairs":witness,"local_support_ca_rmsd_A":round(rms,4),
                          "scope":"specified_observable_structure_site_not_functional_equivalence"}
@@ -976,11 +994,15 @@ def decide_candidate(holo, prepared, evidence, literature=None, *, coordinate_si
             if missing:
                 reasons.append('MAPPED_SITE_NOT_FULLY_OBSERVED')
             if facts['construct_comparison']['status'] == 'UNRESOLVED':
-                reconsider = (compare_deposited_site_variant(holo,hblock,block,hs,structure,entity,obs,facts['construct_comparison'])
+                variant_trace = {}
+                reconsider = (compare_deposited_site_variant(holo,hblock,block,hs,structure,entity,obs,
+                                                             facts['construct_comparison'], trace=variant_trace)
                               if review_site_variants and identity and complete_target and not missing
                               and experimental['method']=='X-RAY DIFFRACTION' and len(structure)==len(hs)==1 else None)
                 if reconsider is None:
                     reasons.append('CONSTRUCT_DIFF_REQUIRES_REVIEW')
+                    if variant_trace:
+                        facts['construct_comparison'] = dict(facts['construct_comparison'], variant_review=variant_trace)
                 else:
                     facts['construct_comparison'] = reconsider
             has_altlocs = target_alt or facts['candidate_site_altloc_positions'] or facts['holo_site_altloc_positions']

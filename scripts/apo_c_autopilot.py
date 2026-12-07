@@ -557,8 +557,8 @@ def coordinate_readback_candidate(observation, include_routed):
     if not include_routed:
         return False
     from apo_c_copy_route import ROUTE
-    from apo_c_component_routes import COFACTOR, MIXED, NONMETAL
-    return observation.get('readback_route') in {ROUTE, COFACTOR, MIXED, NONMETAL}
+    from apo_c_component_routes import COFACTOR, CONFORMERS, MIXED, NONMETAL
+    return observation.get('readback_route') in {ROUTE, COFACTOR, CONFORMERS, MIXED, NONMETAL}
 
 
 def materialize_candidate(evidence, pdb, directory, limit, *, include_routed=False):

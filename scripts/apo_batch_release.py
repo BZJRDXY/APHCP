@@ -374,10 +374,15 @@ def release(run, feedback, expected_sha, previous=None):
                         state=state,
                         admission=admission["status"],
                         scope_reasons=admission["reasons"],
+                        **({"holo_scope_evidence": admission["target_scope_evidence"]}
+                           if "target_scope_evidence" in admission else {}),
                         **({"measured_holo_blockers":by_site.get('holo_blockers', []),
                             "limited_evidence":by_site.get('limited_evidence', {})} if routes else {}),
                         discovery=discovery["status"],
+                        continuation=site_continuations(discovery, by_site),
                         budget_omitted=discovery.get("budget_omitted", len(discovery.get("candidate_budget_omitted", []))),
+                        **({"pinned_candidates": discovery["pinned_candidates"]}
+                           if "pinned_candidates" in discovery else {}),
                         **({"route": routes[sid]["branch"]} if routes else {}),
                         **({'holo_ligand_role':site['holo_ligand_role']} if 'holo_ligand_role' in site else {}),
                         technical_relations=len(by_site["technical"]),
@@ -388,6 +393,9 @@ def release(run, feedback, expected_sha, previous=None):
                 )
             durable_json(view / "site_outcomes.json", ledger)
             durable_json(view / "qualified_index.json", index)
+            durable_json(view / "continuation_plan.json", continuation_plan(
+                ledger, sha(run / "dispatch_closeout.json"), sha(view / "site_outcomes.json"),
+            ))
             if final.exists():
                 require(
                     sha(final / "qualified_index.json")
@@ -428,6 +436,100 @@ def summary(index):
     )
 
 
+def site_continuations(discovery, by_site):
+    """Retain technical and budget gaps even when a site already has a first Apo."""
+    by_reason = {
+        "query_retry_pending": {"QUERY_DEADLINE", "TECHNICAL_QUERY_FAILURE",
+                                "QUERY_RETRY_PENDING", "SUPPLEMENTAL_QUERY_INCOMPLETE",
+                                "PINNED_HOLO_SOURCE_UNAVAILABLE", "TECHNICAL_HOLO_ADMISSION"},
+        "query_retry_exhausted": {"QUERY_RETRY_BUDGET_EXHAUSTED"},
+    }
+    pending = [label for label, states in by_reason.items()
+               if discovery["status"] in states
+               or discovery.get("supplement", {}).get("status") in states]
+    if discovery.get("sequence_query_errors") and "query_retry_pending" not in pending:
+        pending.append("query_retry_pending")
+    if discovery.get("revision_gaps") or discovery.get("supplement", {}).get("revision_gaps"):
+        pending.append("revision_metadata")
+    if by_site["technical"]:
+        pending.append("source_or_readback")
+    if by_site.get("assignment_budget_candidates"):
+        pending.append("assignment_budget")
+    if (discovery.get("candidate_budget_omitted") or discovery.get("budget_omitted")
+            or discovery.get("supplement", {}).get("budget_omitted")):
+        pending.append("candidate_budget")
+    return pending
+
+
+def continuation_plan(ledger, dispatch_sha256, ledger_sha256):
+    """Produce independent, bounded follow-up lanes while preserving released firsts."""
+    priority = {
+        "query_retry_pending": "retry_query",
+        "query_retry_exhausted": "retry_query_in_new_budget",
+        "revision_metadata": "recover_revision_metadata",
+        "source_or_readback": "recover_source_or_readback",
+        "candidate_budget": "continue_candidate_budget",
+        "assignment_budget": "continue_chain_assignments",
+    }
+    idle = {"ZERO_JOINT_CANDIDATES", "ZERO_CANDIDATES", "OBSERVED_EMPTY"}
+    tasks = []
+    for site in ledger:
+        actions = [priority[k] for k in site["continuation"] if k in priority]
+        state = site["state"]
+        blocked_identity = site["discovery"] in ("REQUIRED_CHAIN_MAPPING_UNRESOLVED", "CHAIN_MAPPING_UNRESOLVED")
+        if not actions and state == "QUALIFIED_COMPLETE":
+            continue
+        if blocked_identity:
+            actions.append("review_chain_identity")
+        elif state != "QUALIFIED_COMPLETE" and state not in idle and not actions:
+            actions.append("review_scientific_evidence")
+        elif state in idle and not actions:
+            actions.append("recheck_on_new_archive")
+        if actions:
+            tasks.append({
+                "system_id": site["system_id"], "actions": actions,
+                "preserve_released_first": state == "QUALIFIED_COMPLETE",
+                "discovery": site["discovery"], "state": state,
+            })
+    return {"dispatch_sha256": dispatch_sha256, "site_outcomes_sha256": ledger_sha256, "tasks": tasks}
+
+
+def consume_conformation(view, selection):
+    """Reopen one measured conformation, outside the complete empty-site index."""
+    sid, pdb = selection["system_id"], selection["candidate"]
+    require(re.fullmatch(r"holo:[A-Za-z0-9]{4}:[A-Za-z0-9]+", sid)
+            and re.fullmatch(r"[A-Z0-9]{4}", pdb), "invalid conformation locator")
+    root = view.parent
+    samples, _ = sealed(root)
+    case = samples.get(sid)
+    require(case is not None, "conformation Holo is outside the frozen roster")
+    site = read_json(root / "dispatch_closeout.json")["by_site"][sid]
+    evidence = site.get("limited_evidence", {}).get(pdb, {})
+    require("observed_conformation_evidence" in evidence.get("evidence_fields", ())
+            and evidence["screen_sha256"] == selection["screen_sha256"], "no matching sealed conformation")
+    branch = root / "ordinary"
+    screen_path = branch / "by_site" / sid.replace(":", "_") / "screen" / pdb / "screen.json"
+    require(sha(screen_path) == selection["screen_sha256"], "conformation evidence changed")
+    screen = read_json(screen_path)
+    require((screen["system_id"], screen["pdb"]) == (sid, pdb), "conformation source identity changed")
+    keys = ("assembly", "model", "instance")
+    rows = [row for row in screen["observed_conformation_evidence"]
+            if all(row[k] == selection[k] for k in keys)]
+    require(len(rows) == 1 and rows[0].get("standard_delivery_licensed") is False,
+            "conformation locator does not define one limited observation")
+    row, = rows
+    pin = read_json(branch / "resolved_sources.json")[pdb]
+    candidate_path, digest, _, revision = pin["source"]
+    require(digest == screen["input"]["source_sha256"] == sha(Path(candidate_path))
+            and revision == screen["input"]["revision"]
+            and sha(Path(case["source_uri"])) == case["identity"]["source_sha256"],
+            "conformation original or revision changed")
+    return dict(system_id=sid, candidate=pdb, scope="limited_conformation_observation",
+                empty_site_use_licensed=False, evidence=row, screen_sha256=selection["screen_sha256"],
+                holo_original={"path": case["source_uri"], "sha256": case["identity"]["source_sha256"]},
+                candidate_original={"path": candidate_path, "sha256": digest, "revision": revision})
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="mode", required=True)
@@ -451,7 +553,9 @@ def main():
     r.add_argument("--previous-pointer")
     x = commands.add_parser("consume")
     x.add_argument("run", type=Path)
-    x.add_argument("--locator", type=Path)
+    locators = x.add_mutually_exclusive_group()
+    locators.add_argument("--locator", type=Path)
+    locators.add_argument("--conformation-locator", type=Path)
     a = p.parse_args()
     if a.mode == "check":
         require(
@@ -501,13 +605,14 @@ def main():
         require(
             bool(policy.independent_version), "no independent release is registered"
         )
-        result = (
-            controlled_locator(
-                run, read_json(a.locator), policy, require_independent=True
+        if a.conformation_locator:
+            result = consume_conformation(view, read_json(a.conformation_locator))
+        else:
+            result = (
+                controlled_locator(run, read_json(a.locator), policy, require_independent=True)
+                if a.locator
+                else current_index(view, policy, require_independent=True)
             )
-            if a.locator
-            else current_index(view, policy, require_independent=True)
-        )
     print(json.dumps(result, sort_keys=True))
 
 

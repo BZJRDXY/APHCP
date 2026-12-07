@@ -8,7 +8,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
-from apo_c_component_routes import COFACTOR
+from apo_c_autopilot import coordinate_readback_candidate
+from apo_c_component_routes import COFACTOR, CONFORMERS
 from apo_c_site_guard import NEIGHBORHOOD_VERSION
 from apo_c_use_decisions import UseDecisions, UsePolicyError, controlled_locator, current_decisions, current_index, holo_key
 
@@ -123,6 +124,27 @@ def test_competing_neighborhood_takes_priority_over_unresolved_cofactor(scope, v
     use = policy.record(record, audit)["empty_site_use"]
     assert (use["status"], use["reason"]) == (status, reason)
     assert use.get("retained_cofactor_status") == (None if retained else "NOT_ESTABLISHED")
+
+
+def test_conformer_recheck_requires_its_own_complete_evidence_in_addition_to_neighborhood():
+    route = {"decision": {"delivery_eligible": False}, "readback_route": CONFORMERS}
+    assert coordinate_readback_candidate(route, include_routed=True)
+    assert not coordinate_readback_candidate(route, include_routed=False)
+    policy = UseDecisions(dict(schema_version=1, version="conformer-review", decisions=[],
+                               site_guards={"neighborhood": NEIGHBORHOOD_VERSION}), binding={})
+    record = dict(system_id=SID, candidate="9AAB", readback_route=CONFORMERS,
+                  holo_identity={"revision": "1.1", "source_sha256": "a" * 64, "assembly": "1",
+                                 "model_scope": [1], "target_residue_instances": [["1.C", "XYZ"]]},
+                  apo_original={"revision": "1.1", "sha256": "b" * 64},
+                  apo_observation={"assembly": "1", "model": 1, "instance": "1.A"})
+    clear = {"status": "NO_COMPETING_NEIGHBORHOOD_OBSERVED"}
+    audit = dict(neighborhood_version=NEIGHBORHOOD_VERSION, target_projection="MEASURED_NO_OVERLAP",
+                 candidate_neighborhood=clear, holo_neighborhood={"status": "SINGLE_RECEPTOR_SCOPE_OBSERVED"})
+    assert policy.record(record, audit)["empty_site_use"]["reason"] == "CANDIDATE_CONFORMERS_UNRESOLVED"
+    assert policy.record(record, audit | {"complete_conformer_readback": clear})["empty_site_use"]["status"] == "ELIGIBLE"
+    occupied = audit | {"complete_conformer_readback": clear,
+                        "candidate_neighborhood": {"status": "OBSERVED_COMPETING_NEIGHBORHOOD"}}
+    assert policy.record(record, occupied)["empty_site_use"]["status"] == "EXCLUDED"
 
 
 def test_measured_polymer_overlap_withholds_only_affected_copies(tmp_path):

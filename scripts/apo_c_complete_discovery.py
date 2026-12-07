@@ -1,5 +1,7 @@
 """Durable candidate discovery and revision registration for complete-site online Runs."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
+from apo_c_standard_discovery import PROPOSAL_HEAD, bounded_title_order, readonly
 from pathlib import Path
 import hashlib
 import json
@@ -196,9 +198,20 @@ def freeze_complete_online(root,cfg,stop,roster,supplement_sites=()):
     with ThreadPoolExecutor(max_workers=4) as pool:
         routes=dict(pool.map(lambda sid:discover_site(root,"initial",sid,stop),roster))
         secondary=dict(pool.map(lambda sid:discover_site(root,"supplement",sid,stop),supplement_sites))
-        initial={sid:ordered_candidates(row)[:cfg["candidate_limit"]] for sid,row in routes.items()}
+        initial = {}
+        reserve = read_json(root/"run.json").get("apo_title_reserve", 0)
+        with closing(readonly(Path(cfg["catalog"]))) if reserve else nullcontext(None) as titles:
+            for sid, row in routes.items():
+                order = ordered_candidates(row)
+                limit = cfg["candidate_limit"]
+                if row.get("archived_chain_proposals"):
+                    limit = min(limit, PROPOSAL_HEAD)
+                elif reserve:
+                    order = bounded_title_order(titles, order, limit, reserve)
+                initial[sid] = order[:limit]
         proposals={sid:[p for p in ordered_candidates(row) if p not in initial[sid]] for sid,row in secondary.items()}
-        added={sid:todo[:cfg.get("supplement_candidate_limit",0)] for sid,todo in proposals.items()}
+        added={sid:todo[:min(cfg.get("supplement_candidate_limit",0), cfg["candidate_limit"]-len(initial[sid]))]
+               for sid,todo in proposals.items()}
         wanted={p for row in [*initial.values(),*added.values()] for p in row}
         revision,unresolved=revision_records(root,wanted,stop,pool)
     entries={p:row["metadata"] for p,row in revision.items()}
@@ -215,12 +228,22 @@ def freeze_complete_online(root,cfg,stop,roster,supplement_sites=()):
         extra=added.get(sid,[])
         outcomes[sid]={"status":row["status"],"found":len(row["entities"]),"budget_selected":len(choices),
             "budget_omitted":len(row["entities"])-len(choices),
+            "pinned_candidates":sum(p in pins for p in choices),
             "revision_gaps":{p:unresolved[p] for p in choices if p in unresolved}}
+        if row.get("archived_chain_proposals"):
+            outcomes[sid]["archived_chain_proposals"] = True
+        if row.get("sparse_homomer_sequence_proposal"):
+            outcomes[sid]["sparse_homomer_sequence_proposal"] = True
+            if row.get("sequence_query_errors"):
+                outcomes[sid]["sequence_query_errors"] = row["sequence_query_errors"]
+        if row.get("sparse_homomer_supplement_deferred"):
+            outcomes[sid]["sparse_homomer_supplement_deferred"] = True
         effective[sid]={"entities":{p:row["entities"][p] for p in choices}}
         if sid in secondary:
             other=secondary[sid]
             outcomes[sid]["supplement"]={"status":other["status"],"novel_proposals":len(proposals[sid]),
                 "budget_selected":len(extra),"budget_omitted":len(proposals[sid])-len(extra),
+                "pinned_candidates":sum(p in pins for p in extra),
                 "revision_gaps":{p:unresolved[p] for p in extra if p in unresolved}}
             effective[sid]["entities"].update({p:other["entities"][p] for p in extra})
     discovery=dict(routes=routes,supplement_routes=secondary,screen_routes=effective,

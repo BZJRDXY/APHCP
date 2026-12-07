@@ -14,11 +14,12 @@ from apo_c_discovery_routes import routed_entity_proof
 from apo_c_holo_reference import HoloReferenceFileError, check_reference_file, resolve_holo_reference
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_copy_route import ROUTE, readback_clearance
-from apo_c_component_routes import (COFACTOR, MIXED, NONMETAL, retained_cofactor,
+from apo_c_component_routes import (COFACTOR, CONFORMERS, MIXED, NONMETAL, retained_cofactor,
                                      measured_nonmetal_clearance, mixed_components_complete)
 from apo_c_site_guard import (NEIGHBORHOOD_VERSION, PERIPHERAL_STERIC, candidate_neighborhood,
                              crystal_steric_clearance, flatten, holo_neighborhood, steric_margin)
 from apo_c_pilot import now, read_json, sha
+from apo_c_screen_evidence import read_screen_evidence
 from apo_c_site_run import query, site_path, writer_lock
 from apo_c_use_decisions import UsePolicyError, current_decisions
 from holo_archive_runtime import durable_json
@@ -342,6 +343,18 @@ def real_site(case, holo, candidate, obs, *, measure_neighborhood=False, review_
         expanded["nonmetal_readback"] = (complete_nonmetal_assessment(candidate,obs,c,ci,co,hr,cr,ho,
             target_atoms,target_elements,footprint) if measure_neighborhood and projects is not None
             else {"status":"NONMETAL_CONFORMER_PROJECTION_UNRESOLVED"})
+    complete_projection = False
+    if obs.get("readback_route") == CONFORMERS and measure_neighborhood:
+        from apo_c_complete_site import single_receptor_conformer_clearance
+
+        hb = gemmi.cif.read(case["source_uri"]).sole_block()
+        cb = gemmi.cif.read(candidate).sole_block()
+        clearance = single_receptor_conformer_clearance(case, hb, h, cb, c, obs)
+        expanded["complete_conformer_readback"] = clearance
+        if (projects is None and expanded["candidate_neighborhood"]["status"] == "UNMEASURED"
+                and clearance["status"] == "NO_COMPETING_NEIGHBORHOOD_OBSERVED"):
+            expanded["candidate_neighborhood"] = clearance["crystal"]
+            complete_projection = True
     if obs.get("readback_route") == COFACTOR:
         expanded["retained_cofactor"] = proof
     elif obs.get("readback_route") == MIXED:
@@ -356,7 +369,7 @@ def real_site(case, holo, candidate, obs, *, measure_neighborhood=False, review_
         atom_names_observed=n_atoms,
         nonwater_near_pocket=near,
         projected_ligand_clashes=rivals,
-        target_projection=("UNLOCATABLE" if projects is None else
+        target_projection=("UNLOCATABLE" if projects is None and not complete_projection else
                            "MEASURED_OVERLAP" if rivals else "MEASURED_NO_OVERLAP"),
         local_ca_rmsd_independent_A=None if projects is None else sup.rmsd,
     )
@@ -441,7 +454,8 @@ def _native_receipt(root, sid, p):
     fingerprint = sha(pth / "screen.json")
     policy = current_decisions(root)
     cfg = read_json(root / "run.json")
-    flags = ("review_native_ends", "review_peripheral_context", "review_deep_overlap", "review_site_variants")
+    flags = ("review_native_ends", "review_peripheral_context", "review_deep_overlap", "review_site_variants",
+             "review_candidate_conformers")
     manifest = root / "site_inputs.json"
     frozen = read_json(manifest) if manifest.is_file() else {}
     if any(frozen.get(k, False) != cfg.get(k, False) for k in flags):
@@ -450,11 +464,15 @@ def _native_receipt(root, sid, p):
         if any(frozen.get(k) != cfg.get(k) for k in ("component_route", "use_decisions")):
             raise ValueError("component route or use evidence does not match frozen screening")
         fingerprints = frozen["code_sha256"]
-        for module in ("verify_apo_c_coordinate_screen", "apo_c_use_decisions", "apo_c_site_guard",
-                       "apo_c_component_routes", "apo_c_pair", "apo_c_science"):
+        modules = ("verify_apo_c_coordinate_screen", "apo_c_use_decisions", "apo_c_site_guard",
+                   "apo_c_component_routes", "apo_c_pair", "apo_c_science")
+        if cfg.get("review_candidate_conformers"):
+            modules += ("apo_c_complete_site", "apo_c_complex_pilot", "apo_c_target_scope",
+                        "apo_c_chain_equivalence", "apo_c_local_alignment")
+        for module in modules:
             if fingerprints.get(module) != sha(Path(__file__).with_name(module + ".py")):
                 raise ValueError("frozen readback program changed; screen into a new run")
-    routing = cfg.get("route_complete_nearby_copies") or cfg.get("component_route")
+    routing = cfg.get("route_complete_nearby_copies") or cfg.get("component_route") or cfg.get("review_candidate_conformers")
     if routing and not policy.neighborhood_required:
         raise ValueError("copy route requires the registered neighborhood use qualification")
     first_verified = None
@@ -482,10 +500,10 @@ def _native_receipt(root, sid, p):
     records, audits, assets = [], [], {}
     if not (folder / "holo.json").exists():
         durable_json(folder / "holo.json", holo)
-    if read_json(pth / "screen.json")["system_id"] != sid:
-        raise ValueError("candidate decision belongs to another site")
-    evidence = read_json(pth / "evidence.json")
     result = read_json(pth / "screen.json")
+    if result["system_id"] != sid:
+        raise ValueError("candidate decision belongs to another site")
+    evidence = read_screen_evidence(pth, result)
     started = time.time()
     clock = time.monotonic()
     outcome = 'error'
@@ -708,7 +726,7 @@ def audit_run(root, controls, *, require_use_policy=False):
                     )
                 )
                 continue
-            ev = read_json(path / "evidence.json")
+            ev = read_screen_evidence(path, res)
             obs = ev["entities"][0]["assembly_observations"][0]
             extra = real_site(case, holo, ev["candidate_source"]["path"], obs)
             qc = check_observation(case, holo, ev, ev["entities"][0], obs)

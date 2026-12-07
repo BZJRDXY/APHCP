@@ -11,7 +11,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from apo_c_chain_equivalence import assignment_evidence, symmetry_proof
-from apo_c_discovery_routes import organism_id, polymer_sequence
+from apo_c_discovery_routes import composite_source_taxa, organism_id, polymer_sequence
 from apo_c_pair import atom_pos, ca, exact_construct_containment, get_sequence, reference_positions, revision, sequence_map
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_site_run import digest
@@ -45,6 +45,8 @@ class DepositedChain(NamedTuple):
     author: str
     taxon: str | None
     accessions: tuple
+    reference_by_accession: dict | None = None
+    composite_taxa: tuple = ()
 
 
 def chain_key(block, structure, label, rows, *, allow_aligned_register=False):
@@ -69,7 +71,27 @@ def chain_key(block, structure, label, rows, *, allow_aligned_register=False):
         return None
     accession=ids[0] if len(ids)==1 else None
     ref=reference_positions(block,accession,author) if accession else {}
-    return DepositedChain(accession,sequence,declared,ref,entity,author,organism_id(block,entity),ids)
+    multi = ({name: reference_positions(block, name, author) for name in ids}
+             if allow_aligned_register and len(ids) > 1 else None)
+    return DepositedChain(accession, sequence, declared, ref, entity, author, organism_id(block, entity),
+                          ids, multi, composite_source_taxa(block, entity))
+
+
+MULTI_ACCESSION_EXACT = "EXACT_DEPOSITED_CONSTRUCT_AND_MULTI_ACCESSION_REGISTER"
+COMPOSITE_SOURCE_EXACT = "EXACT_DEPOSITED_CONSTRUCT_AND_COMPOSITE_SOURCE"
+
+
+def anchored_multi_accession(chain, site_positions):
+    """The same single deposited reference must cover every required position."""
+    tables = chain.reference_by_accession or {}
+    wanted = set(site_positions)
+    covering = [(name, table) for name, table in tables.items() if wanted and wanted <= table.keys()]
+    if len(covering) != 1:
+        return None
+    name, table = covering[0]
+    if any(wanted & other.keys() for key, other in tables.items() if key != name):
+        return None
+    return name, table
 
 
 def chain_alignment_evidence(holo, candidate, site_positions, *, allow_aligned_register=False):
@@ -84,8 +106,21 @@ def chain_alignment_evidence(holo, candidate, site_positions, *, allow_aligned_r
         if holo.monomers[left-1:left+n-1]==candidate.monomers[right-1:right+n-1]:
             if same_accession:
                 return {left+i:right+i for i in range(n)},"SHARED_DEPOSITED_ACCESSION"
-            # No author-chain spelling, RCSB hit or local similarity can establish
-            # this identity. Require both fixed full constructs and one source taxon.
+            if (allow_aligned_register and left == right == 1 and n >= 40
+                    and len(holo.monomers) == len(candidate.monomers) == n
+                    and holo.reference_by_accession and candidate.reference_by_accession
+                    and all(holo.reference_by_accession.values())
+                    and holo.reference_by_accession == candidate.reference_by_accession
+                    and (not holo.taxon or not candidate.taxon or holo.taxon == candidate.taxon)
+                    and anchored_multi_accession(holo, site_positions)):
+                return dict(zip(range(1, n+1), range(1, n+1))), MULTI_ACCESSION_EXACT
+            if (allow_aligned_register and left == right == 1 and n >= 40
+                    and len(holo.monomers) == len(candidate.monomers) == n
+                    and len(set(holo.sequence)) >= 5
+                    and holo.composite_taxa and holo.composite_taxa == candidate.composite_taxa
+                    and holo.accessions == candidate.accessions):
+                return {i: i for i in range(1, n + 1)}, COMPOSITE_SOURCE_EXACT
+            # A simple source without reference IDs still requires the full fixed construct and taxon.
             if not holo.taxon or holo.taxon!=candidate.taxon:
                 return None,"EXACT_CONSTRUCT_WITH_UNRESOLVED_OR_DIFFERENT_TAXON"
             if not (len(holo.monomers)==len(candidate.monomers)==n and holo.monomers==candidate.monomers
@@ -248,7 +283,7 @@ def joint_geometry_constraint(hi, ci, identities, footprint, mapping):
     return compatible
 
 def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_assignments, *,
-                        allow_aligned_register=False):
+                        allow_aligned_register=False, measure_bounded_prefix=False):
     hi, identities, _, ligand, _, footprint, _ = holo_data[:7]
     ci = assembly_instances(cs, assembly, model, include_water=True)
     candidate_keys = {key: chain_key(cb, cs, label, rows, allow_aligned_register=allow_aligned_register)
@@ -275,8 +310,11 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
         return {"status":"HOLO_CHAIN_IDENTITY_NEEDS_REVIEW",**identity_report}
     compatible = joint_geometry_constraint(hi, ci, identities, footprint, sequence_mappings)
     assignments = list(islice(injective_assignments(choices, compatible), max_assignments + 1))
-    if len(assignments) > max_assignments:
-        return {"status":"ASSIGNMENT_BUDGET_EXHAUSTED","assignment_limit":max_assignments,**identity_report}
+    truncated = len(assignments) > max_assignments
+    if truncated:
+        if not measure_bounded_prefix:
+            return {"status": "ASSIGNMENT_BUDGET_EXHAUSTED", "assignment_limit": max_assignments, **identity_report}
+        assignments = assignments[:max_assignments]
     if not assignments:
         return {"status":"NO_JOINT_DEPOSITED_CHAIN_ASSIGNMENT",
                 "assignment_gate":"REQUIRED_SIDE_WITH_NO_DEPOSITED_MATCH" if identity_report["unpaired_required_copies"]
@@ -299,16 +337,21 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
             or x['holo_component'] != x.get('candidate_component')]
         row['candidate_site_alternatives'] = any(key[-1] for key in row['_site_atoms'])
         row['joint_chain_register'] = [
-            {'holo_copy': h, 'candidate_copy': c, 'accession': identities[h][0],
+            {'holo_copy': h, 'candidate_copy': c, 'accession': (
+                 anchored_multi_accession(identities[h], {i for key, i in footprint if key == h})[0]
+                 if identity_basis[h,c] == MULTI_ACCESSION_EXACT else identities[h][0]),
              'mapped_construct_positions': len(sequence_mappings[h, c]),
              'holo_construct_positions': len(identities[h][2]),
              'candidate_construct_positions': len(candidate_keys[c][2]),
              'holo_monomers':identities[h][2],
              'candidate_monomers':candidate_keys[c][2],
              'identity_evidence':identity_basis[h,c],
-             **({'register_sha256':digest(sequence_mappings[h,c])} if identity_basis[h,c] == ALIGNED_REGISTER else {}),
+             **({'register_sha256':digest(sequence_mappings[h,c])}
+                if identity_basis[h,c] in (ALIGNED_REGISTER, MULTI_ACCESSION_EXACT) else {}),
              'holo_entity':identities[h].entity,'candidate_entity':candidate_keys[c].entity,
              'holo_taxon':identities[h].taxon,'candidate_taxon':candidate_keys[c].taxon,
+             **({'source_taxa': list(identities[h].composite_taxa)}
+                if identity_basis[h, c] == COMPOSITE_SOURCE_EXACT else {}),
              'construct_scope': ('EXACT' if identities[h][2] == candidate_keys[c][2]
                                  else 'TERMINAL_DIFFERENCE_NEEDS_REVIEW')}
             for h, c in assignment
@@ -362,9 +405,12 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
         row.pop('_site_atoms', None)
         row.pop('_projected_target', None)
         row.pop('_locally_projected_target', None)
-    return {'status': 'JOINT_MEASUREMENT' if all('measurement_gap' not in x for x in measured) else 'JOINT_MEASUREMENT_WITH_GAPS',
+    status = ('JOINT_MEASUREMENT' if all('measurement_gap' not in x for x in measured)
+              else 'JOINT_MEASUREMENT_WITH_GAPS')
+    return {'status': 'JOINT_MEASUREMENT_BOUNDED_PREFIX' if truncated else status,
+            **({'assignment_limit': max_assignments} if truncated else {}),
             **identity_report, 'assignments': measured,
-            'mapping_conclusion': ('UNIQUE' if len(assignments)==1 else
+            'mapping_conclusion': ('UNENUMERATED_ASSIGNMENTS' if truncated else 'UNIQUE' if len(assignments)==1 else
                                    'OBSERVED_SYMMETRY_EQUIVALENT' if len(classes)==1 else 'MULTIPLE_PHYSICAL_ASSIGNMENTS'),
             'equivalent_assignment_classes': classes, 'symmetry_proofs': equivalence}
 

@@ -19,13 +19,17 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import groupby
 from apo_c_copy_route import ROUTE, nearby_copy_can_be_measured
-from apo_c_component_routes import route as component_route
+from apo_c_component_routes import (
+    CONFORMERS, candidate_conformer_route, preparation_allows_conformer_readback, route as component_route,
+)
 from apo_c_site_run import initialize, query, site_path, writer_lock, outside_xray_scope
 from apo_c_use_decisions import UsePolicyError, current_decisions, resolve_publication, verified_view
 from holo_archive_runtime import durable_json
 from pathlib import Path
 
 import apo_c_autopilot as auto
+from apo_c_closed_site import closed_site_evidence
+from apo_c_screen_evidence import store_screen_evidence
 import apo_c_pair as pair
 import apo_c_science as science
 import gemmi
@@ -324,6 +328,48 @@ def disjoint_reference_domain(holo, prepared, pdb, entity_ids, source):
     return proof if proof and set(proof["disjoint_entities"]) == set(entity_ids) else None
 
 
+def large_site_motion_observed(prepared, candidate_block, entity, observation):
+    """Preserve a measured corresponding conformation without licensing empty-site use."""
+    decision = observation["decision"]
+    rmsd = decision.get("local_ca_rmsd_A")
+    if (rmsd is None or not np.isfinite(rmsd) or rmsd < 2.0
+            or decision["identity_basis"] != "SIFTS_CHAIN"
+            or decision.get("unknown_holo_positions") or decision.get("occupied_subsites")
+            or decision.get("covalent_site_links") or decision.get("incomplete_site_altloc_positions")
+            or decision.get("holo_site_altloc_positions") or decision.get("candidate_site_altloc_positions")
+            or "ALTERNATE_CONFORMATIONS_REQUIRE_REVIEW" in decision["reasons"]
+            or "SITE_MODIFICATION_OR_COVALENT_CONTEXT" in decision["reasons"]
+            or decision["site_observation"]["status"] not in {
+                "OBSERVED_NO_COMPETING_OCCUPANCY", "UNRESOLVED",
+            } or len(entity.get("common_uniprot", ())) != 1):
+        return None
+    site = observation["mapped_site"]
+    holo_authors = {row["author_chain"] for row in prepared[3].values()}
+    if (len(holo_authors) != 1 or decision["local_alignment_ca_count"] != len(site)
+            or {row["holo_label_seq"] for row in site} != set(prepared[3])):
+        return None
+    accession, = entity["common_uniprot"]
+    hpos = pair.reference_positions(prepared[0], accession, next(iter(holo_authors)))
+    cpos = pair.reference_positions(candidate_block, accession, observation["author_chain"])
+    register = []
+    for row in site:
+        h, c = row["holo_label_seq"], row["candidate_label_seq"]
+        if (h not in hpos or hpos[h] != cpos.get(c) or not row.get("same_residue_component")
+                or not row.get("observed_positive_heavy_atoms") or row.get("missing_relative_holo_heavy_atoms")):
+            return None
+        register.append([h, c, hpos[h]])
+    if not register or len({r[2] for r in register}) != len(register):
+        return None
+    return {
+        "scope": "corresponding_residues_with_large_local_motion",
+        "assembly": observation["assembly"], "model": observation["model"], "instance": observation["instance"],
+        "accession": accession, "residue_register": sorted(register), "pocket_ca_rmsd_A": rmsd,
+        "construct_status": decision["construct_comparison"]["status"],
+        "screen_reasons": decision["reasons"],
+        "target_space_occupancy": "UNRESOLVED", "standard_delivery_licensed": False,
+    }
+
+
 def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, out, *, max_assembly_instances=128):
     initial = time.monotonic()
     cpu = time.process_time()
@@ -347,6 +393,8 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
                           source_error=source["source_error"])
         elif source.get("origin") == "network_revision_budget_exhausted":
             result.update(status="TECHNICAL", reasons=["NETWORK_REVISION_BUDGET_EXHAUSTED"])
+        elif source.get("origin") == "archive_slot_queue_exhausted":
+            result.update(status="TECHNICAL", reasons=["ARCHIVE_SLOT_QUEUE_EXHAUSTED"])
         else:
             result.update(status="TECHNICAL", reasons=["PINNED_ORIGINAL_UNAVAILABLE"])
     else:
@@ -390,7 +438,7 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
                 e.get("common_uniprot") for e in ev.get("entities", [])):
             result.update(status="TECHNICAL", reasons=["CANDIDATE_MAPPING_FETCH_FAILED"],
                           error=ev["candidate_sifts_error"])
-            write_json(out / "evidence.json", ev)
+            result.update(store_screen_evidence(out, ev, compress=config.get("compress_screen_evidence", False)))
             result["cpu_s"] = time.process_time() - cpu
             result["wall_s"] = time.monotonic() - initial
             return result
@@ -438,14 +486,36 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
         observations = [
             (e, o) for e in ev.get("entities", []) for o in e.get("assembly_observations", [])
         ]
+        potentially_mobile = [(e, o) for e, o in observations if
+                              (o["decision"].get("local_ca_rmsd_A") or 0) >= 2.0]
+        if potentially_mobile:
+            fixed_block = gemmi.cif.read(source["source"][0]).sole_block()
+            qualified_motion = [(o, fact) for e, o in potentially_mobile
+                                if (fact := large_site_motion_observed(prepared, fixed_block, e, o))]
+            if qualified_motion and config.get("measure_closed_site"):
+                fixed_structure = gemmi.make_structure_from_block(fixed_block)
+                assemblies = {}
+                for o, fact in qualified_motion:
+                    if o["assembly"] not in assemblies:
+                        assemblies[o["assembly"]] = assembly_instances(
+                            fixed_structure, str(o["assembly"]), fixed_structure[0], include_water=False)
+                    if closure := closed_site_evidence(holo, prepared, fixed_block, fixed_structure, o, fact,
+                                                       assemblies[o["assembly"]]):
+                        fact["receptor_closure_evidence"] = closure
+            motion = [fact for _, fact in qualified_motion]
+            if motion:
+                result["observed_conformation_evidence"] = motion
         reasons = Counter(r for _, o in observations for r in set(o["decision"]["reasons"]))
         status = decision["status"]
-        if routing or component_mode:
+        conformers = config.get("review_candidate_conformers", False)
+        if routing or component_mode or conformers:
             experiment = decision["candidate_experiment"]
             conflict = experiment["status"] == "CONFLICT" or experiment.get("preparation_conflicts_or_unresolved_additions")
             for _, observation in observations:
                 if routing and nearby_copy_can_be_measured(observation):
                     observation["readback_route"] = ROUTE
+                elif conformers and preparation_allows_conformer_readback(experiment) and candidate_conformer_route(observation):
+                    observation["readback_route"] = CONFORMERS
                 elif component_mode and not conflict:
                     if proposed := component_route(observation, component_mode):
                         observation["readback_route"] = proposed
@@ -532,7 +602,7 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
                 or [ev["status"]]
             )
         result["reasons"] = dict(reasons)
-        write_json(out / "evidence.json", ev)
+        result.update(store_screen_evidence(out, ev, compress=config.get("compress_screen_evidence", False)))
     result["cpu_s"] = time.process_time() - cpu
     result["wall_s"] = time.monotonic() - initial
     result["peak_worker_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -885,9 +955,11 @@ def main():
         parser.error("--resolve-sealed-originals is a separate offline, zero-download mode")
     if args.network_revision_limit is not None and args.network_revision_limit < 0:
         parser.error("ordinary revision allowance cannot be negative")
-    if (args.shared_fetch_root or args.require_independent_first or args.network_revision_limit is not None) and (
+    if args.shared_fetch_root and (not args.fetch_missing or args.complete_discovery or args.resume):
+        parser.error("shared fetching requires a new online screening Run")
+    if (args.require_independent_first or args.network_revision_limit is not None) and (
             not args.fetch_missing or args.complete_sites or args.complete_discovery or args.resume):
-        parser.error("shared fetching and the independent first view are registered by a new ordinary online Run")
+        parser.error("independent first view and ordinary revision budget require a new ordinary online Run")
     root = args.run.resolve()
     if args.complete_discovery:
         from apo_c_complete_site import discover_complete
@@ -945,7 +1017,7 @@ def main():
                 online = args.fetch_missing or registered.get("complete")
                 if online:
                     from apo_c_complete_online import complete_online
-                    if (args.resolve_sealed_originals or args.async_delivery or args.fetch_order!="priority"
+                    if (args.resolve_sealed_originals or args.fetch_order!="priority"
                             or args.fetch_workers>4 or args.max_fetch_attempts>2 or args.fetch_deadline>90
                             or min(args.complete_candidate_limit,args.complete_wall_seconds) < 1
                             or min(args.complete_network_revisions,args.complete_supplement_candidates)<0):
@@ -955,6 +1027,12 @@ def main():
                         network_revision_limit=args.complete_network_revisions,candidate_limit=args.complete_candidate_limit,
                         wall_seconds=args.complete_wall_seconds,cache_before=args.apo_cache_before,
                         supplement_candidate_limit=args.complete_supplement_candidates)
+                    if args.shared_fetch_root is not None:
+                        settings['shared_fetch_root'] = str(args.shared_fetch_root.resolve())
+                    if args.async_delivery:
+                        settings['async_delivery'] = True
+                    if args.release_retry_slot:
+                        settings['release_retry_slot'] = True
                     complete_online(root,settings,resume=args.resume)
                 else:
                     if args.resolve_sealed_originals:

@@ -119,8 +119,8 @@ class Archive:
 
     def request(self, url, kind, output, seconds, trace, *, headers=(), deadline=None, queue_deadline=None,
                 max_bytes=None, lease_fds=()):
-        if queue_deadline is not None and (kind != 'head' or deadline is not None):
-            raise ValueError('Separate bounded admission is only supported for HEAD')
+        if queue_deadline is not None and (kind not in {'head', 'get'} or deadline is not None):
+            raise ValueError('Separate bounded admission requires HEAD or GET without a combined deadline')
         parsed = urlsplit(url)
         protocol = '=https'
         if self.local_test and parsed.scheme == 'http' and parsed.hostname == '127.0.0.1':
@@ -130,8 +130,9 @@ class Archive:
             raise ValueError('archive request outside the fixed RCSB archive')
         output = Path(output)
         queued = time.monotonic()
-        admission = (self._head_slot(queued, queue_deadline, trace) if queue_deadline is not None
-                     else self.slot(kind, deadline, trace=trace))
+        admission = (self._head_slot(queued, queue_deadline, trace)
+                     if kind == 'head' and queue_deadline is not None
+                     else self.slot(kind, queue_deadline if queue_deadline is not None else deadline, trace=trace))
         with admission as (number, slot_fd):
             started = time.monotonic()
             remaining = min(seconds, deadline-started) if deadline is not None else seconds

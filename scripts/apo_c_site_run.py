@@ -122,8 +122,19 @@ def initialize(root, samples, meta, sources, prefilter):
         frozen['review_deep_overlap'] = True
     if read_json(root / 'run.json').get('review_site_variants'):
         frozen['review_site_variants'] = True
+    if read_json(root / 'run.json').get('review_candidate_conformers'):
+        frozen['review_candidate_conformers'] = True
+        frozen['code_sha256'].update({name: sha(Path(__file__).with_name(name + '.py')) for name in (
+            'apo_c_complete_site', 'apo_c_complex_pilot', 'apo_c_target_scope',
+            'apo_c_chain_equivalence', 'apo_c_local_alignment')})
     if read_json(root / 'run.json').get('review_peripheral_nonpolymer'):
         frozen['review_peripheral_nonpolymer'] = True
+    if read_json(root / 'run.json').get('measure_closed_site'):
+        frozen['measure_closed_site'] = True
+        frozen['code_sha256']['apo_c_closed_site'] = sha(Path(__file__).with_name('apo_c_closed_site.py'))
+    if read_json(root / 'run.json').get('compress_screen_evidence'):
+        frozen['compress_screen_evidence'] = True
+        frozen['code_sha256']['apo_c_screen_evidence'] = sha(Path(__file__).with_name('apo_c_screen_evidence.py'))
     if use_decisions := read_json(root / 'run.json').get('use_decisions'):
         frozen['use_decisions'] = use_decisions
     record = root / 'site_inputs.json'

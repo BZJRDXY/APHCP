@@ -12,21 +12,26 @@ import requests
 from scipy.spatial import cKDTree
 
 from apo_c_autopilot import read_holo_role
-from apo_c_complex_pilot import ALIGNED_REGISTER, holo_view, inspect_observation, open_original
+from apo_c_complex_pilot import (
+    ALIGNED_REGISTER, COMPOSITE_SOURCE_EXACT, MULTI_ACCESSION_EXACT, anchored_multi_accession,
+    holo_view, inspect_observation, open_original,
+)
 from apo_c_discovery_routes import exact_deposited_sequence_query, site_mapping_segments
 from apo_c_holo_reference import check_reference_file, resolve_holo_reference
 from apo_c_local_alignment import AUDIT, TRIAL, fit, max_shift, trial_ensemble
 from apo_c_pair import align_coordinates, ca, sequence_map, write_assembly
-from apo_c_pilot import now, read_json, rcsb, sha, uniprot_mappings
-from apo_c_science import compare_construct, compare_deposited_site_variant, complete_altlocs, end_segments_only
+from apo_c_pilot import RcsbPageError, now, read_json, rcsb, sha, uniprot_mappings
+from apo_c_science import compare_construct, compare_deposited_site_variant, complete_altlocs, component_key, end_segments_only
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_site_guard import (
     NEIGHBORHOOD_VERSION, candidate_neighborhood, steric_margin,
 )
 from apo_c_site_run import digest, outside_xray_scope, site_path, writer_lock
 from apo_c_target_scope import observed_target_view
-from apo_c_triplet_regression import positive_heavy, residue_index
+from apo_c_standard_discovery import archive_candidates
+from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
 from apo_c_use_decisions import current_decisions, live_index
+from apo_c_assembly_cache import shared_assembly
 from holo_archive_runtime import durable_json
 from holo_source_mapping import assembly_instances
 
@@ -84,7 +89,8 @@ def candidate_order(copy_hits, entries):
 
 def discover_complete(root, sid, *, sequence_only=False):
     """Propose entries from every required side, using exact deposited sequence on accession gaps."""
-    case, _, _, view = holo_case(root,sid,allow_aligned_register=aligned_register_enabled(root))
+    case, block, _, view = holo_case(root,sid,allow_aligned_register=aligned_register_enabled(root))
+    run_config = read_json(root/"run.json")
     query_pdb = case["identity"]["pdb_id"]
     mapping,receipt={},None
     if not sequence_only:
@@ -96,19 +102,22 @@ def discover_complete(root, sid, *, sequence_only=False):
             receipt={"technical_error":str(error)}
     anchors,gaps,queries={},{},{}
     accession_hits={}
+    mixed_registers={}
     chains = {copy:view[1][copy] for copy,_,_ in case["identity"]["binding_instances"]}
     for copy,label,_ in case["identity"]["binding_instances"]:
         chain=chains[copy]
         wanted={n for k,n in view[5] if k==copy}
+        mixed = anchored_multi_accession(chain, wanted) if chain is not None and not chain.accession else None
+        if mixed:
+            mixed_registers[copy]=mixed
         if sequence_only:
             continue
-        if chain is None or not chain.accession:
+        if chain is None or not (chain.accession or mixed):
             gaps[copy]="deposited chain identity or accession is unresolved"
             continue
-        accession=chain.accession
+        accession,deposited=mixed or (chain.accession,chain.reference)
         segments=mapping.get(accession,{}).get("mappings",())
         register=site_mapping_segments(segments,label,chain.entity,chain.author,wanted)
-        deposited=chain.reference
         basis="compatible_segmented_sifts"
         if register is None:
             partial={r:deposited[r] for r in wanted if r in deposited}
@@ -138,21 +147,43 @@ def discover_complete(root, sid, *, sequence_only=False):
     primary_status=("REQUIRED_CHAIN_MAPPING_UNRESOLVED" if gaps else
                     "HAS_JOINT_CANDIDATES" if entries else "ZERO_JOINT_CANDIDATES")
     order=sorted(entries)
+    sparse_homomer = (
+        not sequence_only and 0 < len(entries) <= 12 and len(chains) > 1
+        and all(chain and chain.accession and chain.taxon for chain in chains.values())
+        and len({(chain.monomers, chain.taxon) for chain in chains.values()}) == 1
+    )
     exact_attempts={}
     sequence_query_errors={}
+    query_failure = None
     side_hits=accession_hits
-    if not entries:
+    defer_sparse = sparse_homomer and read_json(root/"run.json").get("complete_defer_sparse_homomer", False)
+    if not entries or mixed_registers or (sparse_homomer and not defer_sparse):
+        primary_order = order
         side_hits={copy:{} for copy in chains}
         saved = {}
         for copy,chain in chains.items():
-            if chain is None or not chain.taxon or len(chain.sequence)<40 or "X" in chain.sequence:
+            if entries and not sparse_homomer and copy not in mixed_registers:
+                side_hits[copy]=accession_hits.get(copy,{})
+                continue
+            if chain is None or not (chain.taxon or copy in mixed_registers) or len(chain.sequence)<40 or "X" in chain.sequence:
                 sequence_query_errors[copy]="no unambiguous deposited sequence and organism for exact fallback"
                 side_hits[copy]=accession_hits.get(copy,{})
                 continue
             seq="".join(chain.sequence)
             if seq not in saved:
-                saved[seq]=exact_deposited_sequence_query(root,seq)
+                try:
+                    saved[seq]=exact_deposited_sequence_query(root,seq)
+                except (RcsbPageError, requests.RequestException) as error:
+                    if not entries and not run_config.get("archived_chain_index"):
+                        raise
+                    if not entries:
+                        query_failure = error
+                    saved[seq]=error
             query=saved[seq]
+            if isinstance(query, Exception):
+                sequence_query_errors[copy]=str(query)
+                side_hits[copy]=accession_hits.get(copy,{})
+                continue
             exact_attempts[copy]={"accession":chain.accession,"entity":chain.entity,"taxon":chain.taxon,
                                   **{k:v for k,v in query.items() if k!="hits"}}
             exact_hits=grouped_hits(query,query_pdb)
@@ -161,15 +192,27 @@ def discover_complete(root, sid, *, sequence_only=False):
                              else exact_hits[p] for p in dict.fromkeys([*exact_hits,*fallback])}
         entries=intersect_required_copies(side_hits)
         order=candidate_order(side_hits,entries)
+        if sparse_homomer:
+            original=set(primary_order)
+            order = primary_order + [pdb for pdb in order if pdb not in original]
+    archived = False
+    if not entries and not sequence_only and (index := run_config.get("archived_chain_index")):
+        entries, order = archive_candidates(index, run_config["catalog"], block, chains, query_pdb)
+        archived = bool(entries)
+    if not entries and query_failure is not None:
+        raise query_failure
     status=("HAS_JOINT_CANDIDATES" if entries else "REQUIRED_CHAIN_MAPPING_UNRESOLVED"
             if (sequence_only and sequence_query_errors) or any(copy in gaps for copy in sequence_query_errors)
             else "ZERO_JOINT_CANDIDATES")
     if not entries and isinstance(receipt,dict) and receipt.get("technical_error") and sequence_query_errors:
         raise requests.RequestException("mapping failed and exact sequence was unavailable for a necessary side")
     return dict(entities=entries,candidate_order=order,required_chain_register=anchors,
+                **({"archived_chain_proposals": True} if archived else {}),
                 required_chain_gaps=[{"copy":copy,"reason":why} for copy,why in gaps.items()],
                 queries=[{k:v for k,v in q.items() if k!="hits"} for q in queries.values()],sifts_receipt=receipt,
                 accession_only_status=primary_status,sequence_supplement=exact_attempts,
+                **({"sparse_homomer_sequence_proposal": True} if sparse_homomer else {}),
+                **({"sparse_homomer_supplement_deferred": True} if defer_sparse else {}),
                 sequence_query_errors=sequence_query_errors,proposals_by_required_copy={c:len(h) for c,h in side_hits.items()},
                 status=status)
 
@@ -213,7 +256,7 @@ def placements(points, h, c, independent):
     return full, variants
 
 
-def partner_clearance(structure, copies, model, assignment, projections, elements):
+def partner_clearance(structure, copies, model, assignment, projections, elements, *, retain_components=False):
     """Check all observed nonwater atoms outside the selected receptor copies."""
     selected = set(dict(assignment).values())
     minimum = None
@@ -221,6 +264,7 @@ def partner_clearance(structure, copies, model, assignment, projections, element
     all_targets = cKDTree(np.concatenate(projections))
     per_projection = None
     zero_contacts = []
+    component_clearance = []
     for key, (operator, _, residues) in copies.items():
         for author,residue in residues:
             if residue.is_water() or (key in selected and residue.entity_type==gemmi.EntityType.Polymer):
@@ -248,7 +292,10 @@ def partner_clearance(structure, copies, model, assignment, projections, element
                             "occupancy": atom.occ, "xyz": list(xyz), "projection_hits": hits,
                         })
             xyz = [x["xyz"] for x in atoms]
-            if not xyz or min(all_targets.query(xyz)[0])>6:
+            if not xyz:
+                continue
+            center_distance = float(min(all_targets.query(xyz)[0]))
+            if center_distance > 6:
                 continue
             radii = [x["element"] for x in atoms]
             margins = [steric_margin(pts,elements,xyz,radii) for pts in projections]
@@ -259,8 +306,16 @@ def partner_clearance(structure, copies, model, assignment, projections, element
             minimum=low if minimum is None else min(minimum,low)
             if low < 0:
                 nearby.append((key,author,str(residue.seqid),residue.name, [round(x,4) for x in margins]))
+                if retain_components:
+                    component_clearance.append({
+                        "copy": key, "author_chain": author, "residue": str(residue.seqid),
+                        "component": residue.name, "entity_type": residue.entity_type.name,
+                        "minimum_center_distance_A": round(center_distance, 4),
+                        "minimum_surface_margin_A": round(low, 4),
+                    })
     return {"status": EMPTY if not nearby else HOLD, "surface_margin_A":minimum,
-            "unresolved_assembly_contacts":nearby, "zero_occupancy_contacts":zero_contacts, "model":model}
+            "unresolved_assembly_contacts":nearby, "zero_occupancy_contacts":zero_contacts, "model":model,
+            **({"component_clearance": component_clearance} if component_clearance else {})}
 
 
 def compatible_receptor_anchors(hi, ci, measured, *, maximum=32):
@@ -547,7 +602,8 @@ def crystal_environment(structure, method):
 
 
 def check_assignment(view, structure, copies, assembly, measured, independent=False, *,
-                     method="X-RAY DIFFRACTION", local_alignment_policy=None, include_projection_evidence=False):
+                     method="X-RAY DIFFRACTION", local_alignment_policy=None, include_projection_evidence=False,
+                     allow_exact_local_fit=False):
     hi, _, members, points, _, footprint, scope_reasons, target = view
     assignment = measured["assignment"]
     by_holo = Counter(x["holo_instance"] for x in measured.get("site_residues",()))
@@ -558,8 +614,27 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
         blockers.append("REQUIRED_SITE_ATOMS_UNOBSERVED_OR_DIFFERENT")
     if measured.get("zero_occupancy_nearby_review"):
         blockers.append("NEIGHBOR_ATOMS_WITH_ZERO_OCCUPANCY")
-    if measured.get("global_ca_rmsd_A",float("inf"))>3:
-        blockers.append("GLOBAL_RECEPTOR_FIT_ABOVE_LIMIT")
+    global_fit = measured.get("global_ca_rmsd_A", float("inf"))
+    local_fit = measured.get("local_pocket_ca_rmsd_A", float("inf"))
+    global_fit_evidence = {}
+    if global_fit > 3:
+        register = measured.get("joint_chain_register", ())
+        exact = (
+            allow_exact_local_fit and method == "X-RAY DIFFRACTION" and target.get("complete")
+            and np.isfinite(global_fit) and np.isfinite(local_fit) and local_fit <= 1
+            and len(assignment) == len(register)
+            and {(row["holo_copy"], row["candidate_copy"]) for row in register} == set(map(tuple, assignment))
+            and all(row["construct_scope"] == "EXACT" for row in register)
+            and sum(by_holo.values()) >= 4 and min(by_holo.values(), default=0) >= 3
+            and {(r["holo_instance"], r["holo_label_seq"]) for r in measured["site_residues"]} == footprint
+        )
+        if exact:
+            global_fit_evidence = {"exact_construct_local_fit": {
+                "whole_receptor_rmsd_A": round(global_fit, 5), "local_rmsd_A": round(local_fit, 5),
+                "observed_residues_per_required_copy": dict(by_holo),
+            }}
+        else:
+            blockers.append("GLOBAL_RECEPTOR_FIT_ABOVE_LIMIT")
     if measured.get("local_pocket_ca_rmsd_A",float("inf"))>1.5:
         blockers.append("LOCAL_REQUIRED_SITE_FIT_ABOVE_LIMIT")
     if blockers:
@@ -645,7 +720,10 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
         indices=state["indices"]
         geometry=[fit[indices] for fit in fits]
         symbols=[elements[i] for i in indices]
-        assembled=partner_clearance(structure,copies,structure[0].num,assignment,geometry,symbols)
+        assembled = partner_clearance(
+            structure, copies, structure[0].num, assignment, geometry, symbols,
+            retain_components=include_projection_evidence,
+        )
         if environment is None:
             alt=chr(0)
             selected_copies = [(copies[key][1], copies[key][0].transform) for key in selected]
@@ -676,6 +754,8 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
         state_decisions.append(dict(atom_indices=indices, member_altlocs=state["member_altlocs"],
                                     status=state_status, assembly_status=steric, crystal_status=crystal["status"],
                                     crystal_projection_statuses=crystal.get("projection_statuses", [])))
+        if assembled.get("component_clearance") and state_status == HOLD:
+            state_decisions[-1]["unresolved_component_clearance"] = assembled["component_clearance"]
         if assembled["zero_occupancy_contacts"]:
             zero_occupancy_by_state.append({"target_altlocs": state["member_altlocs"],
                                             "contacts": assembled["zero_occupancy_contacts"]})
@@ -691,7 +771,80 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
                     "target_reference_xyz_A": reference.tolist()} if repair_used or include_projection_evidence else {}),
                 **({"target_state_clearance":inspected} if alternatives else {}),
                 **({"receptor_conformer_count":len(conformers)} if with_alternatives else {}),
-                **diagnostic)
+                **diagnostic, **global_fit_evidence)
+
+
+def conformer_component_clearance(block, copies, contacts, placements):
+    """Measure every originally unresolved component against every accepted placement."""
+    if not contacts:
+        return []
+    if not placements:
+        return None
+    targets = [cKDTree(points) for points in placements]
+    evidence = []
+    for contact in contacts:
+        instance, author, number, component = component_key(contact)
+        if instance not in copies:
+            return None
+        operator, _, rows = copies[instance]
+        found = [residue for chain, residue in rows
+                 if (chain, str(residue.seqid), residue.name) == (author, str(number), component)]
+        if len(found) != 1 or found[0].entity_type != gemmi.EntityType.NonPolymer:
+            return None
+        atoms = positive_heavy(found[0], operator)
+        expected = set(ccd_heavy_atoms(block, component) or ())
+        if not expected or {atom["name"] for atom in atoms} != expected or not complete_altlocs(atoms, expected):
+            return None
+        metal = any(gemmi.Element(atom["element"]).is_metal for atom in atoms)
+        if metal != bool(contact.get("contains_observed_metal")):
+            return None
+        coordinates = [a["xyz"] for a in atoms]
+        closest = [float(min(t.query(coordinates)[0])) for t in targets]
+        # A clear target surface does not establish native metal coordination.
+        # Require the entire uncertain metal-bearing component to be outside the local shell.
+        limit = 6. if metal else 4.
+        if not all(np.isfinite(d) and d > limit for d in closest):
+            return None
+        evidence.append({"component": component_key(contact), "metal_bearing": metal,
+                         "minimum_distance_to_target_A": round(min(closest), 5), "placements": len(closest)})
+    return evidence
+
+
+def single_receptor_conformer_clearance(case, hb, hs, cb, cs, observation):
+    """Recheck one exact candidate copy with the whole-site conformer engine."""
+    if len(hs) != 1 or len(cs) != 1 or cs[0].num != observation["model"]:
+        return {"status": "CONFORMER_MODEL_SCOPE_UNRESOLVED"}
+    identity = case["identity"]
+    if len(identity["binding_instances"]) != 1:
+        return {"status": "CONFORMER_RECEPTOR_SCOPE_UNRESOLVED"}
+    view = holo_view(hb, hs, hs[0], identity, allow_aligned_register=True)
+    assembly = str(observation["assembly"])
+    mapping = {identity["binding_instances"][0][0]: observation["instance"]}
+    observations = inspect_observation(view, hs, cb, cs, cs[0], assembly, 32, allow_aligned_register=True)
+    match = [row for row in observations.get("assignments", ())
+             if dict(row["assignment"]) == mapping and not row.get("measurement_gap")]
+    if len(match) != 1 or not match[0]["candidate_site_alternatives"] or not all(
+            row["construct_scope"] == "EXACT" for row in match[0]["joint_chain_register"]):
+        return {"status": "CONFORMER_EXACT_COPY_UNRESOLVED"}
+    measured = match[0]
+    ordinary_site = {(row["holo_label_seq"], row["candidate_label_seq"]) for row in observation["mapped_site"]}
+    whole_site = {(row["holo_label_seq"], row["candidate_label_seq"]) for row in measured["site_residues"]}
+    if ordinary_site != whole_site:
+        return {"status": "CONFORMER_FOOTPRINT_DIFFERS"}
+    copies = assembly_instances(cs, assembly, cs[0], include_water=True)
+    screening = check_assignment(view, cs, copies, assembly, measured, include_projection_evidence=True)
+    if screening["status"] != EMPTY:
+        return screening
+    readback = check_assignment(view, cs, copies, assembly, measured, independent=True,
+                                include_projection_evidence=True)
+    if difference := complete_readback_difference(screening, readback):
+        return {"status": "CONFORMER_READBACK_DIFFERS", "difference": difference}
+    contacts = observation["decision"].get("unresolved_nonwater_contacts", ())
+    first = conformer_component_clearance(cb, copies, contacts, screening.get("target_placement_xyz_A", ()))
+    second = conformer_component_clearance(cb, copies, contacts, readback.get("target_placement_xyz_A", ()))
+    if first is None or second is None or not same_readback_evidence(first, second):
+        return {"status": "CONFORMER_COMPONENT_CLEARANCE_UNRESOLVED"}
+    return readback | {"component_clearance": second}
 
 
 def check_construct_compatibility(result, measured, hb, cb, hs, cs, hi, ci, holo_assembly, assembly):
@@ -736,7 +889,9 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
     if outside_xray_scope(metadata) and metadata.get("complete_method_scope")!="REVIEWED_ELECTRON_MICROSCOPY":
         return dict(status="SCOPE",reason="EXPERIMENT_METHOD_OUTSIDE_TESTED_SCOPE",system_id=sid,pdb=pdb)
     if not pin.get("source"):
-        return dict(status="TECHNICAL",reason="PINNED_ORIGINAL_UNAVAILABLE",system_id=sid,pdb=pdb)
+        reason = ("ARCHIVE_SLOT_QUEUE_EXHAUSTED" if pin.get("origin") == "archive_slot_queue_exhausted"
+                  else "PINNED_ORIGINAL_UNAVAILABLE")
+        return dict(status="TECHNICAL",reason=reason,system_id=sid,pdb=pdb)
     run_config = read_json(root/"run.json")
     aligned_register = aligned_register_enabled(root)
     case, hb, hs, view = holo_case(root,sid,allow_aligned_register=aligned_register)
@@ -787,18 +942,25 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
     observed = observed_target_view(hb, ident, view) if observed_evidence_mode and method == "X-RAY DIFFRACTION" else None
     partial_results, local_construct_results = [], []
     local_construct = run_config.get("complete_construct_footprint", False)
+    allow_exact_local_fit = run_config.get("complete_allow_exact_local_fit", False)
+    if type(allow_exact_local_fit) is not bool:
+        raise ValueError("complete_allow_exact_local_fit must be a Boolean")
     if type(local_construct) is not bool:
         raise ValueError("complete_construct_footprint must be a Boolean")
     reports, candidates = [], []
     for assembly in assemblies:
-        observations=inspect_observation(view,hs,cb,cs,cs[0],assembly,assignment_budget,
-                                         allow_aligned_register=aligned_register)
+        observations = inspect_observation(
+            view, hs, cb, cs, cs[0], assembly, assignment_budget,
+            allow_aligned_register=aligned_register,
+            measure_bounded_prefix=run_config.get("complete_measure_bounded_prefix", False),
+        )
         copies=assembly_instances(cs,assembly,cs[0],include_water=True)
         scanned=[]
         for measured in observations.get("assignments",()):
             alignment_options = {"local_alignment_policy": local_alignment_policy} if local_alignment_policy else {}
             scope_options = {"include_projection_evidence": True} if local_construct and method == "X-RAY DIFFRACTION" else {}
             placed=check_assignment(view,cs,copies,assembly,measured,independent,method=method,
+                                    allow_exact_local_fit=allow_exact_local_fit,
                                     **scope_options,**alignment_options)
             tested=check_construct_compatibility(placed,measured,hb,cb,hs,cs,view[0],copies,ident["assembly"],assembly)
             if scope_options and (limited := local_construct_footprint(placed,tested,
@@ -832,9 +994,10 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
             if tested["status"]!=EMPTY:
                 continue
             claims=[{k:chain[k] for k in ("holo_copy","candidate_copy","identity_evidence","holo_entity",
-                         "candidate_entity","holo_taxon","candidate_taxon","register_sha256") if k in chain}
+                         "candidate_entity","holo_taxon","candidate_taxon","register_sha256","source_taxa") if k in chain}
                     for chain in measured["joint_chain_register"]
-                    if chain["identity_evidence"] in ("EXACT_DEPOSITED_MONOMERS_AND_TAXON",ALIGNED_REGISTER)]
+                    if chain["identity_evidence"] in (
+                        "EXACT_DEPOSITED_MONOMERS_AND_TAXON", ALIGNED_REGISTER, MULTI_ACCESSION_EXACT, COMPOSITE_SOURCE_EXACT)]
             if claims:
                 tested["fallback_chain_identity_proof"]=claims
             register=[list(row) for row in measured["assignment"]]
@@ -844,7 +1007,7 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
                 author_chain=next(a for a,r in rows if r.entity_type==gemmi.EntityType.Polymer),
                 label_asym=label,required_chain_assignment=register,measurement=tested))
         reports.append({"assembly":assembly,"mapping_status":observations["status"],
-                        **{key:observations[key] for key in ("copy_options","identity_gaps","assignment_gate",
+                        **{key:observations[key] for key in ("copy_options","identity_gaps","assignment_gate","assignment_limit",
                                                              "unpaired_required_copies") if key in observations},
                         "assignment_groups":observations.get("equivalent_assignment_classes",[]),
                         "candidate_measurements":scanned})
@@ -990,7 +1153,7 @@ def complete_readback_difference(screened, reread):
     for field in ("assignment", "site_rows", "per_holo_chain_residue_counts", "projections",
                   "receptor_conformer_count", "target_state_decisions", "local_alignment_trials",
                   "target_placement_xyz_A", "target_reference_xyz_A", "max_target_shift_from_reference_A",
-                  "construct_evidence", "fallback_chain_identity_proof"):
+                  "construct_evidence", "fallback_chain_identity_proof", "exact_construct_local_fit"):
         if not same_readback_evidence(screened.get(field), reread.get(field)):
             return field
     # A repaired pass requires the explicit mechanism and all projection coordinates on both sides.
@@ -1001,6 +1164,25 @@ def complete_readback_difference(screened, reread):
                 or any(not fields <= trial.keys() for trial in trials)):
             return "REPAIR_EVIDENCE_INCOMPLETE"
     return None
+
+
+def local_assembly_export(folder, pdb, assembly, structure):
+    asset = folder / f"complete_{pdb}_{assembly}.cif"
+    qc_path = asset.with_suffix(".readback.json")
+    if asset.is_file() and qc_path.is_file():
+        qc = read_json(qc_path)
+        check_reference_file(asset, qc["sha256"])
+    else:
+        staged = asset.with_suffix(".partial.cif")
+        staged.unlink(missing_ok=True)
+        qc = write_assembly(structure, assembly, staged)
+        if asset.exists():
+            check_reference_file(asset, qc["sha256"])
+            staged.unlink()
+        else:
+            staged.replace(asset)
+        durable_json(qc_path, qc)
+    return {"path": str(asset), "qc": qc}
 
 
 def complete_receipt(root,sid,pdb,pins,metadata,cfg):
@@ -1043,24 +1225,15 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg):
                                "assignment": item["required_chain_assignment"], "difference": difference})
             continue
         if item["assembly"] not in done:
-            asset=folder/f"complete_{pdb}_{item['assembly']}.cif"
-            qc_path=asset.with_suffix(".readback.json")
-            if asset.exists() and qc_path.exists():
-                qc=read_json(qc_path)
-                check_reference_file(asset,qc["sha256"])
+            export_cache = read_json(root / "run.json").get("complete_assembly_cache")
+            if export_cache:
+                done[item["assembly"]] = shared_assembly(
+                    export_cache, source, pdb, item["assembly"], item["model"], structure, write_assembly,
+                )
             else:
-                # A stop after exporting but before writing the QC can be recovered.
-                staged=asset.with_suffix(".partial.cif")
-                staged.unlink(missing_ok=True)
-                qc=write_assembly(structure,item["assembly"],staged)
-                if asset.exists():
-                    check_reference_file(asset,qc["sha256"])
-                    staged.unlink()
-                else:
-                    staged.replace(asset)
-                durable_json(qc_path,qc)
-            done[item["assembly"]]={"path":str(asset),"qc":qc}
-            assets[str(asset)]=qc
+                done[item["assembly"]] = local_assembly_export(folder, pdb, item["assembly"], structure)
+            asset = done[item["assembly"]]
+            assets[asset["path"]] = asset["qc"]
         obs={k:v for k,v in item.items() if k!="measurement"}
         records.append(dict(ref,system_id=sid,candidate=pdb,apo_original=source,
             apo_observation=obs,apo_assembly=done[item["assembly"]],mapped_site=final["measurement"]["site_rows"],

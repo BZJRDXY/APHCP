@@ -10,7 +10,7 @@ from pathlib import Path
 
 from apo_c_pilot import sha
 from apo_c_copy_route import ROUTE
-from apo_c_component_routes import COFACTOR, MIXED, NONMETAL
+from apo_c_component_routes import COFACTOR, CONFORMERS, MIXED, NONMETAL
 from apo_c_site_guard import FACT_VERSION, NEIGHBORHOOD_VERSION, matching_site_fact
 
 
@@ -238,6 +238,9 @@ class UseDecisions:
             elif routed == NONMETAL and (not measured or audit.get("nonmetal_readback",{}).get("status") !=
                                          "OBSERVED_PERIPHERAL_NONMETAL"):
                 decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="NONMETAL_CONFORMERS_UNRESOLVED")
+            elif routed == CONFORMERS and (not measured or audit.get("complete_conformer_readback", {}).get("status")
+                                           != "NO_COMPETING_NEIGHBORHOOD_OBSERVED"):
+                decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="CANDIDATE_CONFORMERS_UNRESOLVED")
             elif cofactor_unresolved:
                 decision = dict(decision, status="HOLD_NEIGHBORHOOD", reason="RETAINED_COFACTOR_NOT_ESTABLISHED")
             elif routed == MIXED and not self.neighborhood_required:

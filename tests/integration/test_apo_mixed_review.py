@@ -21,6 +21,29 @@ def measure():
         mixed.load_definitions({"scorer": source}, "scorer", {"unknown"}, {})
 
 
+def test_complete_scope_checks_extra_crystal_polymer_and_ignores_the_target_copy():
+    observed = SimpleNamespace(label_seq=7, entity_id="receptor")
+    units = {"1.A": ("receptor-op", [("A", observed)]), "1.L": ("target-op", [])}
+    subject = {"source_uri": "fixed", "identity": {"source_sha256": "x", "revision": "1.1",
+               "pdb_id": "1ABC", "model_scope": [1], "assembly": "1", "binding_instances": [["1.A", "A", "1"]]}}
+    neighbor = {"key": ["B", "B", "9", "ALA", "2_555", "Polymer"], "closest": 3.57}
+    def survey(key, model, coordinates, ignored):
+        assert ignored == [("A", "receptor-op"), ("L", "target-op")]
+        return [neighbor, {"key": ["C", "C", "1", "SO4", "1_555", "NonPolymer"]}]
+    science = {
+        "original": lambda *_: (None, [SimpleNamespace(num=1)], {"X-RAY DIFFRACTION"}, {"receptor"}),
+        "units": lambda *_: units,
+        "targets_from": lambda *_: ([(None, [0., 0., 0.])], [("1.L",)], {}, {}),
+        "res_coords": lambda *_: [(None, [1., 0., 0.])],
+        "topo": lambda *_: ([], [], []),
+        "crystal": lambda *_: object(),
+        "gather_extra_crystal": survey,
+    }
+    context, _, issues = mixed.holo_context(subject, science)
+    assert issues == ["additional_holo_crystal_scope_unresolved"]
+    assert context["holo_crystal_neighbors"] == [neighbor]
+
+
 def test_changed_scorer_dependency_is_rejected(tmp_path):
     path = tmp_path / "scorer.py"
     path.write_bytes(b"original")

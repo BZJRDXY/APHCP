@@ -81,6 +81,26 @@ def polymer_sequence(block, entity):
     return tuple(mon for _, mon in rows)
 
 
+def composite_source_taxa(block, entity):
+    """Return an unambiguous explicitly deposited composite gene source."""
+    rows = []
+    for category, key in (("_entity_src_nat.", "pdbx_ncbi_taxonomy_id"),
+                          ("_entity_src_gen.", "pdbx_gene_src_ncbi_taxonomy_id"),
+                          ("_pdbx_entity_src_syn.", "ncbi_taxonomy_id")):
+        data = block.get_mmcif_category(category)
+        for flag, raw in zip(data.get("entity_id", []), data.get(key, [])):
+            if str(flag) != str(entity):
+                continue
+            value = str(raw or "").strip()
+            if value in ("", ".", "?"):
+                continue
+            tokens = [v.strip() for v in value.split(",")]
+            if not all(v.isascii() and v.isdecimal() and int(v) > 0 for v in tokens):
+                return ()
+            rows.append(tuple(sorted({int(v) for v in tokens})))
+    return rows[0] if rows and len(rows[0]) > 1 and all(row == rows[0] for row in rows) else ()
+
+
 def organism_id(block, entity):
     ids = set()
     for category, key in (('_entity_src_nat.', 'pdbx_ncbi_taxonomy_id'),
@@ -302,6 +322,14 @@ def ordinary_admission(case, catalog, review):
             reasons.append("incomplete_target_altloc")
             break
     status = "HOLO_SCIENCE_DEFERRED" if reasons else "READY_FOR_DISCOVERY"
+    if reasons:
+        base["target_scope_evidence"] = {
+            "source_sha256": case["identity"]["source_sha256"],
+            "members": [{key: member[key] for key in ("instance", "label_asym", "author_chain",
+                        "author_seq", "component", "ccd_heavy_atom_names", "observed_heavy_atom_names",
+                        "missing_ccd_heavy_atom_names")} for member in holo["target_members"]],
+            "external_covalent_connections": holo["external_covalent_connections"],
+        }
     return (holo, prepared) if not reasons else None, dict(base, status=status, reasons=reasons,
         role_status=role['status'], holo_ligand_role=role['historic_role'],
         review_status=holo.get("reviewed_holo_role", {}).get("status"), methods=methods)
@@ -581,7 +609,8 @@ def ordinary_route(root, case, prechecked, *, sequence_if_at_most, verify_deposi
     route, note = freeze_route(root, case, sequence_if_at_most,
                               verify_deposited_pair=verify_deposited_pair,
                               recover_deposited_site=recover_deposited_site, prechecked=prechecked)
-    gaps = {"UNRESOLVED_TARGET_ALIAS", "NO_TARGET_CHAIN_MAPPING", "UNRESOLVED_TARGET_CHAIN_MAPPING"}
+    gaps = {"NO_DEPOSITED_UNIPROT", "UNRESOLVED_TARGET_ALIAS", "NO_TARGET_CHAIN_MAPPING",
+            "UNRESOLVED_TARGET_CHAIN_MAPPING"}
     alternate = None
     if recover_exact_sequence and (note["status"] in gaps
             or note.get("identity_mode") == PAIR_MODE and note.get("candidates", 0) <= 8):
@@ -596,9 +625,15 @@ def ordinary_route(root, case, prechecked, *, sequence_if_at_most, verify_deposi
                 alternate = sequence
                 note = (detail if route is None else note) | {
                     "prior_discovery_status": note["status"], "exact_sequence_status":detail["status"]}
+            elif route is None:
+                note = detail | {"prior_discovery_status": note["status"], "exact_sequence_status": detail["status"]}
+            else:
+                note["exact_sequence_status"] = detail["status"]
     if route or alternate:
         route = annotate_entity_routes(route, alternate)
         note.update(candidates=len(route["entities"]), identity_mode=route["identity_mode"])
+        if route["entities"] and note["status"] == "ZERO_CANDIDATES":
+            note["status"] = "HAS_CANDIDATES"
     return route, note
 
 

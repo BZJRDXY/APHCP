@@ -13,6 +13,7 @@ from apo_c_natural_roster import QC
 from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
 from apo_c_site_run import site_path, writer_lock
+from apo_c_standard_discovery import checked_index
 from apo_c_use_decisions import current_decisions, current_index
 from holo_archive_runtime import durable_json
 
@@ -23,7 +24,9 @@ BRANCHES = ('ordinary', 'complex')
 
 def fixed(path, value):
     if path.exists():
-        require(read_json(path) == value, f'frozen input changed: {path}')
+        # Compare the persisted JSON representation, including tuple-based
+        # source locators that are stored as arrays.
+        require(read_json(path) == json.loads(json.dumps(value)), f'frozen input changed: {path}')
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         durable_json(path, value)
@@ -47,7 +50,7 @@ def evidence(name):
     return rows, expected
 
 
-def route(case, db, roles, scopes, observed=None):
+def route(case, db, roles, scopes, observed=None, *, scope_evidence=None):
     sid, identity = case['id'], case['identity']
     require(re.fullmatch(r'holo:[A-Za-z0-9]{4}:[A-Za-z0-9]+',sid) and sid.split(':')[1] == case['pdb'], 'invalid System ID')
     row = db.execute("SELECT pdb_id,status,output_uri,error_message FROM run_item WHERE object_id=? "
@@ -92,7 +95,7 @@ def route(case, db, roles, scopes, observed=None):
     if sid in roles:
         require(re.fullmatch('[a-f0-9]{64}',roles[sid].get('review_source_sha256','')), 'missing role evidence fingerprint')
     if branch == 'complex' and not reasons:
-        from apo_c_complex_pilot import open_original
+        from apo_c_complex_pilot import holo_view, open_original
         import gemmi
         try:
             block, structure, _ = open_original(src['path'],row[0],identity['revision'],src['sha256'])
@@ -100,12 +103,17 @@ def route(case, db, roles, scopes, observed=None):
                 reasons.append('model_scope')
             if [gemmi.cif.as_string(x) for x in block.find_values('_exptl.method')] != ['X-RAY DIFFRACTION']:
                 reasons.append('experiment_method')
-            if row[1]=='OBSERVED' and not reasons:
-                from apo_c_complex_pilot import holo_view
+            if not reasons:
                 view = holo_view(block,structure,structure[0],identity,allow_aligned_register=True)
-                reasons.extend(view[6])
-                if not view[7]['complete'] and not reasons:
+                flags = view[6] if row[1] == 'OBSERVED' else [
+                    reason for reason in view[6] if reason != 'HOLO_TARGET_OR_SITE_ALTERNATIVES']
+                reasons.extend(flags)
+                if not view[7]['complete'] and not flags:
                     reasons.append('incomplete_target_scope')
+                if reasons and scope_evidence is not None:
+                    scope_evidence.update(source_sha256=src['sha256'], issues=view[7]['issues'],
+                                          terminal_chemistry=view[7].get('terminal_chemistry', []),
+                                          required_receptor_copies=[item[0] for item in identity['binding_instances']])
         except (ValueError, OSError, RuntimeError) as error:
             return 'deferred', ['technical_fixed_holo_evidence_unreadable',str(error)], record.get('role')
     return ('deferred' if reasons else branch), reasons, record.get('role')
@@ -120,6 +128,9 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
     fixed(root / 'complete_holo_inputs.json', {c['id']: c for c in cases})
     fixed(root / 'run.json', dict(catalog=opts['catalog'], use_decisions=binding,
                                   complete_aligned_register=True, complete_construct_footprint=True,
+                                  complete_allow_exact_local_fit=True,
+                                  complete_defer_sparse_homomer=True,
+                                  **opts.get("complete_scale_settings", {}),
                                   complete_local_alignment='isolated_anchor_stable_projection_v5_local_shell'))
     fixed(root / 'use_decisions.json', read_json(Path(opts['policy'])))
     for filename, data in [('holo_role_review.json', roles), ('reviewed_holo_complete_scope.json', scopes)]:
@@ -130,13 +141,33 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
     args = ['--complete-sites', '--fetch-missing', '--workers', '8', '--fetch-workers', '4',
             '--max-fetch-attempts', '2', '--fetch-deadline', '90', '--complete-network-revisions', budget,
             '--complete-candidate-limit', opts['limit'], '--complete-wall-seconds', seconds,
+            '--complete-supplement-candidates', '8',
             '--apo-cache-runs', opts['cache'], '--apo-cache-before', opts['cutoff']]
     if (root / 'online_policy.json').is_file():
         args.append('--resume')
+    elif opts.get('share_complete_pool'):
+        args.extend(['--shared-fetch-root', opts['pool']])
+    if opts.get('pipelined_complex'):
+        args.append('--async-delivery')
+    if opts.get('yield_download_retry'):
+        args.append('--release-retry-slot')
     invoke(sys.executable, 'apo_c_coordinate_screen.py', root, *args)
     screen = read_json(root / 'online_status.json')
-    require(screen['state'] in ('screened', 'screened_with_source_gaps', 'screened_with_discovery_gaps'),
+    require(screen['state'] in ('screened', 'screened_with_source_gaps', 'screened_with_discovery_gaps',
+                                'screened_with_supplement_continuation'),
             f"complex dispatch incomplete: {screen['state']}")
+    initial = root / 'complete_initial_closeout.json'
+    if initial.is_file() and screen.get('phase') == 'initial':
+        from apo_c_complete_online import supplement_plan
+        plan = supplement_plan(root, read_json(initial),
+                               {"supplement_candidate_limit": 8, "defer_sparse_homomer": True})
+        if any(site["maximum_new_candidates"] for site in plan["sites"].values()):
+            # The second pass uses the registered snapshot and remaining wall/candidate budgets.
+            invoke(sys.executable, 'apo_c_coordinate_screen.py', root, '--complete-sites', '--resume')
+            screen = read_json(root / 'online_status.json')
+            require(screen['state'] in ('screened', 'screened_with_source_gaps', 'screened_with_discovery_gaps',
+                                        'screened_with_supplement_continuation'),
+                    f"complex supplement incomplete: {screen['state']}")
     native = read_json(root / 'controlled_use_index.json')
     require(native == current_index(root, current_decisions(root, required=True)), 'complex index changed')
     fixed(root / 'dispatch_consumer_index.json', native)
@@ -147,7 +178,7 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
         sid = case['id']
         entry = outcomes[sid]
         issues = dict(entry.get('revision_gaps', {}))
-        measurements, blockers, limited = {}, set(), {}
+        measurements, blockers, limited, incomplete = {}, set(), {}, []
         local = site_path(root, sid)
         for pdb in read_json(root / 'complete_pairs.json')[sid]:
             path = local / 'screen' / pdb / 'screen.json'
@@ -157,13 +188,18 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
             row = read_json(path)
             measurements[pdb] = row['status']
             blockers.update(row.get('holo_scope_reasons', []))
+            if any(assembly.get("mapping_status") in (
+                "JOINT_MEASUREMENT_BOUNDED_PREFIX", "ASSIGNMENT_BUDGET_EXHAUSTED",
+            ) for assembly in row.get("assemblies", ())):
+                incomplete.append(pdb)
             evidence_types = [k for k in ('observed_target_evidence','construct_footprint_evidence') if row.get(k)]
             if evidence_types:
                 limited[pdb] = dict(screen_sha256=sha(path), evidence_fields=evidence_types)
             if row['status'] == 'TECHNICAL' or (local/'deliveries'/(pdb+'.technical.json')).is_file():
                 issues[pdb] = row.get('reason') or 'DELIVERY_TECHNICAL'
         by_site[sid] = dict(technical=issues, measurements=measurements,
-                            holo_blockers=sorted(blockers), limited_evidence=limited)
+                            holo_blockers=sorted(blockers), limited_evidence=limited,
+                            assignment_budget_candidates=incomplete)
     inputs = {p:sha(root / p) for p in ('samples.json','run.json','complete_holo_inputs.json','use_decisions.json',
                                          'holo_role_review.json','reviewed_holo_complete_scope.json')}
     fixed(root / 'dispatch_registration.json', dict(inputs=inputs))
@@ -192,6 +228,33 @@ def batch(root, freeze, name):
                 scorer_sha=os.environ['APO_SCORER_SHA256'], review_python=os.environ['APO_REVIEW_PYTHON'],
                 limit=int(os.getenv('APO_CANDIDATE_LIMIT', '256')), cold=int(os.getenv('APO_COLD_LIMIT', '128')),
                 wall=int(os.getenv('APO_DISPATCH_SECONDS', '14400')))
+    share_complete_pool = os.getenv('APO_SHARE_COMPLETE_POOL', '0')
+    require(share_complete_pool in ('0', '1'), 'APO_SHARE_COMPLETE_POOL must be 0 or 1')
+    if share_complete_pool == '1':
+        opts['share_complete_pool'] = True
+    for env, key in (('APO_PIPELINED_COMPLEX', 'pipelined_complex'),
+                     ('APO_YIELD_DOWNLOAD_RETRY', 'yield_download_retry'),
+                     ('APO_COMPRESS_SCREEN_EVIDENCE', 'compress_screen_evidence')):
+        value=os.getenv(env, '0')
+        require(value in ('0','1'), f'{env} must be 0 or 1')
+        if value == '1':
+            opts[key] = True
+    scale = os.getenv("APO_SCALE_CONTRACT", "0")
+    require(scale in ("0", "1"), "APO_SCALE_CONTRACT must be 0 or 1")
+    archive, archive_sha = os.getenv("APO_ARCHIVED_CHAIN_INDEX"), os.getenv("APO_ARCHIVED_CHAIN_INDEX_SHA256")
+    if archive or archive_sha:
+        require(scale == "1" and archive and re.fullmatch("[a-f0-9]{64}", archive_sha or ""),
+                "archive index requires the scale contract and a fixed SHA-256")
+    if scale == "1":
+        settings = {
+            "complete_measure_bounded_prefix": True,
+            "apo_title_reserve": 4,
+            "complete_assembly_cache": str(root.parent / "complete_assembly_assets"),
+        }
+        if archive:
+            bound = {"path": archive, "sha256": archive_sha}
+            settings["archived_chain_index"] = {"path": str(checked_index(bound)), "sha256": archive_sha}
+        opts["complete_scale_settings"] = settings
     require(opts['cold'] >= 0 and opts['limit'] >= 1 and opts['wall'] >= 200, 'invalid resource budget')
     require(sha(Path(opts['scorer'])) == opts['scorer_sha'], 'scorer fingerprint differs')
     policy = read_json(Path(opts['policy']))
@@ -202,8 +265,11 @@ def batch(root, freeze, name):
     routes = {}
     with closing(open_catalog(catalog)) as db:
         for case in cases:
-            branch, reasons, role = route(case, db, roles, scopes, observed)
+            scope = {}
+            branch, reasons, role = route(case, db, roles, scopes, observed, scope_evidence=scope)
             routes[case['id']] = dict(branch=branch, reasons=reasons, holo_ligand_role=role)
+            if scope:
+                routes[case['id']]['target_scope_evidence'] = scope
     fixed(root / 'mixed_routes.json', routes)
     groups = {key:[c for c in cases if routes[c['id']]['branch'] == key] for key in BRANCHES}
     counts = {k:len(v) for k,v in groups.items()}
@@ -231,7 +297,9 @@ def batch(root, freeze, name):
                    '--batch',name,'--policy',root/'use_decisions.json','--shared-pool',opts['pool'],
                    '--cache-runs',opts['cache'],'--cache-before',opts['cutoff'],'--coordinate-revisions',budgets[key],
                    '--candidate-limit',opts['limit'],'--discovery-seconds',min(1800,seconds[key]//2),
-                   '--dispatch-seconds',seconds[key],*opts_role)
+                   '--dispatch-seconds',seconds[key],*opts_role,
+                   *(['--release-retry-slot'] if opts.get('yield_download_retry') else []),
+                   *(['--compress-screen-evidence'] if opts.get('compress_screen_evidence') else []))
             invoke(opts['review_python'],'apo_batch_release.py','review',child,opts['scorer'],opts['scorer_sha'],child/'independent.json')
         else:
             screen_complex(child, cohort, opts, budgets[key], seconds[key], roles, scopes, binding)
@@ -271,6 +339,8 @@ def combine(root, routes, scorer_sha):
             status = ('TECHNICAL_HOLO_ADMISSION' if 'technical_fixed_holo_evidence_unreadable' in row['reasons']
                       else 'HOLO_EXPERIMENT_OUTSIDE_SCOPE' if 'experiment_method' in row['reasons'] else 'HOLO_SCIENCE_DEFERRED')
             admissions[sid] = dict(status=status,reasons=row['reasons'])
+            if scope := row.get('target_scope_evidence'):
+                admissions[sid]['target_scope_evidence'] = scope
             outcomes[sid] = admissions[sid]
             by_site[sid] = dict(technical={},measurements={})
     require(set(outcomes)==set(routes)==set(admissions)==set(by_site),'incomplete mixed site ledger')

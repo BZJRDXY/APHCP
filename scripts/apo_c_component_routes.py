@@ -15,9 +15,37 @@ from holo_source_mapping import assembly_instances, connection_edges
 COFACTOR = "MEASURE_RETAINED_COFACTOR"
 MIXED = "MEASURE_MIXED_PERIPHERAL_COMPONENTS"
 NONMETAL = "MEASURE_NONMETAL_COMPONENT_CONFORMERS"
+CONFORMERS = "MEASURE_COMPLETE_SITE_CONFORMERS"
 NEAR = "NONWATER_CONTACT_IN_MAPPED_SITE"
 METAL = "SITE_METAL_COORDINATION_REQUIRES_REVIEW"
 ALT = "ALTERNATE_CONFORMATIONS_REQUIRE_REVIEW"
+
+
+def preparation_allows_conformer_readback(experiment):
+    details = experiment.get("preparation_conflicts_or_unresolved_additions", ())
+    if not details:
+        return experiment.get("status") != "CONFLICT"
+    return all(row.get("field") == "_exptl_crystal_grow.pdbx_details"
+               and row.get("reason") == "added component requires context" for row in details)
+
+
+def candidate_conformer_route(observation):
+    decision = observation["decision"]
+    reasons = set(decision.get("reasons", ()))
+    contacts = decision.get("unresolved_nonwater_contacts", ())
+    return (
+        observation["status"] == "ACTUAL_CONTACTS_MEASURED"
+        and decision["status"] == "REVIEW" and ALT in reasons and reasons <= {ALT, NEAR, METAL}
+        and decision.get("identity_basis") not in (None, "UNRESOLVED")
+        and decision.get("candidate_site_altloc_positions")
+        and not decision.get("holo_site_altloc_positions")
+        and decision.get("construct_comparison", {}).get("status") == "IDENTICAL"
+        and not any(decision.get(key) for key in ("unknown_holo_positions", "incomplete_site_altloc_positions",
+                                                  "occupied_subsites"))
+        and (bool(contacts) or reasons == {ALT})
+        and all(row.get("kind") in {"nonpolymer", "single_atom"} for row in contacts)
+        and (METAL not in reasons or any(row.get("contains_observed_metal") for row in contacts))
+    )
 
 
 def route(observation, enabled):

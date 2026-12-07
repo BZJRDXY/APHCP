@@ -5,8 +5,11 @@ import gemmi
 import numpy as np
 from scipy.spatial import cKDTree
 
-from apo_c_complex_pilot import DepositedChain, chain_alignment_evidence, injective_assignments
+from apo_c_closed_site import core_placements, projection_contacts
+from apo_c_complex_pilot import DepositedChain, MULTI_ACCESSION_EXACT, chain_alignment_evidence, injective_assignments
 from apo_c_complete_site import EMPTY, HOLD, check_assignment, candidate_order, intersect_required_copies, unobserved_terminal_context
+from apo_c_complete_site import conformer_component_clearance
+from apo_c_component_routes import preparation_allows_conformer_readback
 from apo_c_target_scope import alternate_target_states, carboxyl_atom_evidence
 
 
@@ -28,6 +31,59 @@ def test_joint_search_ranking_requires_every_necessary_side():
     entries=intersect_required_copies(sources)
     assert entries=={"A111":["A111_1","A111_4"],"B222":["B222_2","B222_4"]}
     assert candidate_order(sources,entries)==["B222","A111"]
+
+
+def test_sparse_homomer_preserves_primary_rank_when_supplementing(monkeypatch, tmp_path):
+    import apo_c_complete_site as complete
+
+    seq = tuple("ACDEFGHIKLMNPQRSTVWY" * 3)
+    first = DepositedChain("P11111", seq, seq, {2: 12}, "1", "A", "9606", ("P11111",))
+    case = {"identity": {"pdb_id": "1ABC", "binding_instances": [("1.A", "A", "1"), ("2.A", "A", "2")]}}
+    view = [None, {"1.A": first, "2.A": first}, None, None, None, {("1.A", 2), ("2.A", 2)}]
+    monkeypatch.setattr(complete, "holo_case", lambda *args, **kwargs: (case, None, None, view))
+    monkeypatch.setattr(complete, "aligned_register_enabled", lambda _: True)
+    monkeypatch.setattr(complete, "uniprot_mappings", lambda *args: ({}, None))
+    monkeypatch.setattr(complete, "rcsb", lambda *_: {"hits": [{"identifier": "3ABC_1"}]})
+    calls = []
+
+    def exact(root, candidate_sequence):
+        calls.append(candidate_sequence)
+        return {"hits": [{"identifier": "2ABC_1"}, {"identifier": "3ABC_1"}]}
+
+    monkeypatch.setattr(complete, "exact_deposited_sequence_query", exact)
+    (tmp_path / "run.json").write_text("{}")
+    route = complete.discover_complete(tmp_path, "holo:1ABC:subject")
+    assert route["sparse_homomer_sequence_proposal"] is True
+    assert calls == ["".join(seq)]
+    assert route["candidate_order"] == ["3ABC", "2ABC"]
+    (tmp_path / "run.json").write_text('{"complete_defer_sparse_homomer": true}')
+    calls.clear()
+    deferred = complete.discover_complete(tmp_path, "holo:1ABC:subject")
+    assert deferred["candidate_order"] == ["3ABC"]
+    assert deferred["sparse_homomer_supplement_deferred"]
+    assert calls == []
+
+
+def test_multi_accession_requires_exact_register_and_one_site_namespace():
+    seq=tuple("ACDEFGHIKLMNPQRSTVWY"*3)
+    registers={"P11111":{i:i+10 for i in range(1,46)}, "P22222":{i:i+40 for i in range(46,61)}}
+    left=DepositedChain(None,seq,seq,{},"1","A",None,tuple(registers),registers)
+    right=left._replace(entity="2",author="B")
+    mapping,basis=chain_alignment_evidence(left,right,{4,23,45},allow_aligned_register=True)
+    assert mapping[45]==45 and basis==MULTI_ACCESSION_EXACT
+    assert chain_alignment_evidence(left,right,{45,46},allow_aligned_register=True)[0] is None
+    shifted=right._replace(reference_by_accession=registers | {"P22222":{46:101}})
+    assert chain_alignment_evidence(left,shifted,{4,23},allow_aligned_register=True)[0] is None
+
+
+def test_closed_geometry_needs_stable_disjoint_placements_and_distinct_contacts():
+    anchors = [(i, (i%4, i%3, i%2), (i%4, i%3, i%2)) for i in range(12)]
+    target=np.array([[0.,0.,0.],[4.,0.,0.]])
+    points, _, _, _=core_placements(anchors,target)
+    assert len(projection_contacts(points,np.array([[0.,0.,1.],[4.,0.,1.]])))==2
+    assert not projection_contacts(points,np.array([[0.,0.,1.]]))
+    shifted=[(i,a,tuple(np.array(b)+([4,0,0] if i%2==0 else [0,0,0]))) for i,a,b in anchors]
+    assert core_placements(shifted,target) is None
 
 
 def member(atoms, key="L", comp="A"):
@@ -74,6 +130,42 @@ def test_one_target_state_in_conflict_blocks_complete_use(monkeypatch):
     result=check_assignment(view,[SimpleNamespace(num=1)],copies,"1",measured)
     assert result["status"]=="TARGET_CONFORMER_COMPETITION_OR_CLEARANCE_DIFFERS"
     assert [v["status"] for v in result["target_state_clearance"]]==[EMPTY,HOLD]
+
+    footprint = {("X", i) for i in range(1, 5)}
+    measured.update(global_ca_rmsd_A=8,
+                    site_residues=[{"holo_instance": h, "holo_label_seq": i} for h, i in sorted(footprint)],
+                    joint_chain_register=[{"holo_copy": "X", "candidate_copy": "Y", "construct_scope": "EXACT"}])
+    view = (*view[:5], footprint, *view[6:])
+    result = check_assignment(view, [SimpleNamespace(num=1)], copies, "1", measured, allow_exact_local_fit=True)
+    assert result["exact_construct_local_fit"]["whole_receptor_rmsd_A"] == 8
+    assert [v["status"] for v in result["target_state_clearance"]] == [EMPTY, HOLD]
+
+    measured["joint_chain_register"][0]["construct_scope"] = "VARIANT"
+    blocked = check_assignment(view, [SimpleNamespace(num=1)], copies, "1", measured, allow_exact_local_fit=True)
+    assert blocked["blocking_evidence"] == ["GLOBAL_RECEPTOR_FIT_ABOVE_LIMIT"]
+
+
+def test_conformer_components_must_clear_every_projection(monkeypatch):
+    import apo_c_complete_site as complete
+    operator = object()
+    residue = SimpleNamespace(seqid="4", name="METAL", entity_type=gemmi.EntityType.NonPolymer)
+    copies = {"1.L": (operator, "L", [("A", residue)])}
+    contact = {"instance": "1.L", "author_chain": "A", "author_seq": "4", "component": "METAL",
+               "contains_observed_metal": True}
+    monkeypatch.setattr(complete, "ccd_heavy_atoms", lambda *_: ["ZN"])
+    monkeypatch.setattr(complete, "positive_heavy", lambda *_: [
+        {"name": "ZN", "element": "Zn", "xyz": [0., 0., 0.], "altloc": "", "occupancy": 0.5}])
+    assert conformer_component_clearance(None, copies, [contact], [[[7., 0., 0.]], [[8., 0., 0.]]])[0][
+        "minimum_distance_to_target_A"] == 7.
+    assert conformer_component_clearance(None, copies, [contact], [[[7., 0., 0.]], [[5., 0., 0.]]]) is None
+
+
+def test_generic_prep_addition_does_not_override_reported_target_conflict():
+    detail = {"field": "_exptl_crystal_grow.pdbx_details", "reason": "added component requires context"}
+    key = "preparation_conflicts_or_unresolved_additions"
+    assert preparation_allows_conformer_readback({"status": "CONFLICT", key: [detail]})
+    assert not preparation_allows_conformer_readback({"status": "CONFLICT", key: [detail, {"field": "_struct.title"}]})
+    assert not preparation_allows_conformer_readback({"status": "CONFLICT", key: [{"field": detail["field"]}]})
 
 
 def test_oxt_annotation_requires_deposited_carboxyl_chemistry():

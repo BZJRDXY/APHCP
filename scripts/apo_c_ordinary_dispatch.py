@@ -12,7 +12,7 @@ from apo_c_complete_discovery import revision_records
 from apo_c_complete_online import log_metadata_traffic, metadata_cost
 from apo_c_coordinate_screen import run_screen
 from apo_c_discovery_routes import holo_role_reviews, ordinary_admission, ordinary_route
-from apo_c_pilot import now, read_json, sha
+from apo_c_pilot import RcsbPageError, now, read_json, sha
 from apo_c_site_run import site_name, site_path, writer_lock
 from apo_c_use_decisions import controlled_locator, current_decisions, live_index
 from holo_archive_runtime import durable_json
@@ -24,6 +24,27 @@ DISCOVERY=("holo_admission.json","discovery_outcomes.json","sample.json","metada
 
 def seal_files(root, names):
     return {str(Path(name)):sha(root/name) for name in names}
+
+
+def discover_ordinary_route(root, case, prechecked, stop):
+    failures = []
+    for _ in range(2):
+        if stop():
+            return None, {"status": "QUERY_DEADLINE", "query_attempt_failures": failures}
+        try:
+            route, note = ordinary_route(root, case, prechecked, sequence_if_at_most=8,
+                verify_deposited_pair=True, recover_deposited_site=True, recover_exact_sequence=True)
+        except (OSError, RuntimeError, ValueError, requests.RequestException) as error:
+            failures.append(str(error))
+            cause = error.__cause__ if isinstance(error, RcsbPageError) else error
+            if not isinstance(cause, (requests.Timeout, requests.ConnectionError)):
+                break
+        else:
+            if failures:
+                note["query_attempt_failures"] = failures
+            return route, note
+    return None, {"status": "TECHNICAL_QUERY_FAILURE", "reason": failures[-1],
+                  "query_attempt_failures": failures}
 
 
 def register(args, root):
@@ -49,9 +70,14 @@ def register(args, root):
         fetch_deadline=args.fetch_seconds, candidate_limit=args.candidate_limit,
         coordinate_revisions=args.coordinate_revisions, discovery_s=args.discovery_seconds,
         dispatch_s=args.dispatch_seconds)
+    if getattr(args, "release_retry_slot", False):
+        registration["release_retry_slot"] = True
     review_path=getattr(args,'role_review',None)
     inputs=INPUTS
     role_config={}
+    if getattr(args, "compress_screen_evidence", False):
+        role_config["compress_screen_evidence"] = True
+        registration["compress_screen_evidence"] = True
     if review_path is not None:
         role_config['holo_role_review_sha256']=sha(review_path)
         registration.update(role_config)
@@ -71,7 +97,8 @@ def register(args, root):
         shutil.copyfile(review_path,root/'holo_role_review.json')
     durable_json(root/"run.json",dict(catalog=str(catalog), component_route="cofactor",
         route_complete_nearby_copies=True, review_native_ends=True, review_peripheral_context=True,
-        review_deep_overlap=True, review_site_variants=True,
+        review_deep_overlap=True, review_site_variants=True, review_candidate_conformers=True,
+        measure_closed_site=True,
         use_decisions=dict(version=decision["version"],sha256=sha(root/"use_decisions.json")),**role_config))
     durable_json(path,dict(configuration=registration, inputs=seal_files(root,inputs), started_epoch=started,
                            started_utc=now()))
@@ -95,13 +122,7 @@ def discover(root, cfg, until):
         prechecked, admission=ordinary_admission(case,cfg["catalog"],reviews.get(case['id']))
         if admission["status"]!="READY_FOR_DISCOVERY":
             return admission,None,{"status":admission["status"],"reasons":admission["reasons"]}
-        if stop():
-            return admission,None,{"status":"QUERY_DEADLINE"}
-        try:
-            route,note=ordinary_route(root,case,prechecked,sequence_if_at_most=8,
-                verify_deposited_pair=True,recover_deposited_site=True,recover_exact_sequence=True)
-        except (OSError,RuntimeError,ValueError,requests.RequestException) as error:
-            return admission,None,{"status":"TECHNICAL_QUERY_FAILURE","reason":str(error)}
+        route,note=discover_ordinary_route(root,case,prechecked,stop)
         if route is not None:
             candidates=sorted(route["entities"])
             selected=candidates[:cfg["candidate_limit"]]
@@ -131,6 +152,7 @@ def discover(root, cfg, until):
         (root/folder).mkdir(parents=True,exist_ok=True)
         durable_json(root/folder/"discovered.json",route)
         chosen={p:v for p,v in route["entities"].items() if p in pins}
+        note["pinned_candidates"] = len(chosen)
         durable_json(root/folder/"used.json",dict(route,entities=chosen))
         paths.extend([folder/"discovered.json",folder/"used.json"])
         rows.append(dict(case=case,accession=route["accession"]))
@@ -169,15 +191,21 @@ def closeout(root):
         files=sorted((local/"screen").glob("*/screen.json"))
         technical={}
         measurements={}
+        limited={}
         for path in files:
             measured=read_json(path)
             measurements[measured["pdb"]]=measured["status"]
             if measured["status"]=="TECHNICAL":
                 technical[measured["pdb"]]=measured["reasons"]
+            if measured.get("observed_conformation_evidence"):
+                limited[measured["pdb"]] = dict(
+                    screen_sha256=sha(path), evidence_fields=["observed_conformation_evidence"],
+                    observations=len(measured["observed_conformation_evidence"]))
         for path in (local/"deliveries").glob("*.technical.json"):
             row_gap=read_json(path)
             technical[row_gap["pdb"]]=[row_gap["reason"]]
-        by_site[sid]=dict(measurements=measurements,technical=technical,first=row["first"])
+        by_site[sid]=dict(measurements=measurements,technical=technical,first=row["first"],
+                          limited_evidence=limited)
     durable_json(root/"dispatch_consumer_index.json",index)
     artifacts=["dispatch_registration.json","dispatch_discovery.json","online_policy.json","online_status.json",
                "site_inputs.json","resolved_sources.json","site_ranking.json","dispatch_metrics.json",
@@ -203,6 +231,8 @@ def main():
     parser.add_argument("--fetch-workers",type=int,default=4)
     parser.add_argument("--attempts",type=int,default=2)
     parser.add_argument("--fetch-seconds",type=float,default=90)
+    parser.add_argument("--release-retry-slot",action="store_true")
+    parser.add_argument("--compress-screen-evidence",action="store_true")
     parser.add_argument("--candidate-limit",type=int,default=256)
     parser.add_argument("--coordinate-revisions",type=int,required=True)
     parser.add_argument("--discovery-seconds",type=int,required=True)
@@ -239,9 +269,13 @@ def main():
                     cache_runs=Path(cfg["cache_runs"]),cache_before=cfg["cache_before"],
                     shared_fetch_root=Path(cfg["shared_fetch_root"]),network_revision_limit=cfg["coordinate_revisions"],
                     require_use_policy=True,log_worker_metadata=True,
+                    release_retry_slot=cfg.get("release_retry_slot", False),
                     resume=(root/"online_policy.json").is_file())
         finally:
             timer.cancel()
+        state=read_json(root/"online_status.json")["state"]
+        if state != "screened":
+            raise RuntimeError(f"ordinary dispatch incomplete: {state}; resume with the frozen registration")
         closeout(root)
         print(sha(root/"dispatch_closeout.json"))
 

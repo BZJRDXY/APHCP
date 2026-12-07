@@ -99,6 +99,9 @@ def supplement_plan(root,baseline,cfg):
         evidence=baseline["initial_outcomes"][sid]
         if row["first"]:
             why="INITIAL_QUALIFIED_FIRST"
+        elif (cfg.get("defer_sparse_homomer", False)
+                and not evidence.get("sparse_homomer_supplement_deferred")):
+            why="INITIAL_OUTSIDE_SPARSE_HOMOMER_SCOPE"
         elif sid in baseline["query_gaps"]:
             why="INITIAL_QUERY_OR_REVISION_UNRESOLVED"
         elif sid in baseline["source_or_delivery_gaps"]:
@@ -143,6 +146,8 @@ def complete_online(root, options, *, resume):
                 options["cache_before"] if options["cache_before"] is not None else time.time(),
             "holo_input_sha256":{n:sha(root/n) for n in INPUT_FILES if (root/n).is_file()},
             "code":{p.name:sha(p) for p in sorted(code.glob("*.py"))}}
+        if read_json(root/"run.json").get("complete_defer_sparse_homomer", False):
+            options["defer_sparse_homomer"] = True
         registered=dict(options=options,started_utc=now(),stop_epoch=time.time()+options["wall_seconds"],
                         use_decisions=frozen_policy)
         durable_json(settings,registered)
@@ -187,16 +192,26 @@ def complete_online(root, options, *, resume):
         n=len(jobs)
         gaps=technical_gaps(outcomes)
         checkpoint("running",n,phase=phase,query_and_revision_gaps=gaps)
+        shared_fetch = options.get("shared_fetch_root")
         finished=screen_as_ready(root,jobs,options["workers"],options["fetch_workers"],options["fetch_attempts"],
              options["fetch_deadline"],Path(options["cache_runs"]) if options["cache_runs"] else None,
              options["cache_before"],catalog=options["catalog"],pause=stop,started_utc=registered["started_utc"],
-             complete=True,network_revision_limit=options["network_revision_limit"])
+             complete=True,network_revision_limit=options["network_revision_limit"],
+             shared_fetch_root=Path(shared_fetch) if shared_fetch else None,
+             async_delivery=options.get("async_delivery", False),
+             release_retry_slot=options.get("release_retry_slot", False))
         index=live_index(root)
         durable_json(root/"controlled_use_index.json",index)
         source_gaps=source_and_delivery_gaps(root,pairs)
         search_state=inquiry_state(gaps)
         state=search_state or ("screened_with_source_gaps" if source_gaps else "screened")
-        if not finished or stop():
+        optional_pause = (phase=="supplement" and options.get("defer_sparse_homomer")
+                          and not pause.exists() and (not finished or search_state=="discovery_pending"
+                                                      or time.time()>=registered["stop_epoch"]))
+        if optional_pause:
+            # A bounded optional search cannot withhold an otherwise sealed primary inventory.
+            state="screened_with_supplement_continuation"
+        if (not finished or stop()) and not optional_pause:
             state="wall_budget_exhausted" if time.time()>=registered["stop_epoch"] else "paused"
         elif phase=="initial" and search_state!="discovery_pending" and not baseline.is_file():
             durable_json(baseline,dict(frozen_utc=now(),index=index,initial_outcomes=outcomes,query_gaps=gaps,

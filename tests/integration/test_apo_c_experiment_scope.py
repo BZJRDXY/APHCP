@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from apo_c_literature import PrimaryLiterature, accession_conflict, accession_state
 from apo_c_pair import anchored_end_alignment, tagged_end_alignment
 from apo_c_priority import order_rankings
-from apo_c_science import complete_altlocs, experiment_record
+from apo_c_science import compare_deposited_site_variant, complete_altlocs, experiment_record
 
 
 def deposition(title, citation=None, preparation=None, doi='10.0000/control'):
@@ -33,6 +33,12 @@ class ExperimentScopeTests(unittest.TestCase):
         self.term = {'matched_term': 'LIG'}
         self.citation = 'Experimental structures of the apo and LIG-bound states of the receptor'
         self.holo = deposition('CRYSTAL STRUCTURE OF THE LIG COMPLEX', self.citation)
+
+    def test_construct_variant_hold_reports_missing_common_accession(self):
+        trace = {}
+        self.assertIsNone(compare_deposited_site_variant(None, None, None, None, None, {}, {},
+                                                         {"status": "UNRESOLVED"}, trace=trace))
+        self.assertEqual(trace, {"reason": "COMMON_ACCESSION_UNRESOLVED"})
 
     def test_native_and_a_title_without_an_experiment_do_not_prove_absence(self):
         for title, state in [('Native receptor', 'DEPOSITION_CONTEXT'), ('Receptor structure', 'NOT_ESTABLISHED'),

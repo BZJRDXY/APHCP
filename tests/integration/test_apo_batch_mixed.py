@@ -3,8 +3,8 @@ import sqlite3
 
 import pytest
 
-from apo_batch_mixed import partition, route
-from apo_batch_release import freeze
+from apo_batch_mixed import fixed, partition, route
+from apo_batch_release import freeze, site_continuations
 
 
 def test_id_only_freeze_routes_from_exact_catalog(tmp_path, monkeypatch):
@@ -14,7 +14,9 @@ def test_id_only_freeze_routes_from_exact_catalog(tmp_path, monkeypatch):
     source = tmp_path/'systems'
     names = ['holo:1ABC:a','holo:1ABC:b']
     for i,sid in enumerate(names):
-        identity = dict(pdb_id='1ABC',revision='1.0',source_sha256='abc',model_scope=[1],binding_instances=[1]*(i+1),target_residue_instances=[1])
+        receptors = [['1.A', 'A', '1'], ['1.B', 'B', '1']][:i+1]
+        identity = dict(pdb_id='1ABC',revision='1.0',source_sha256='abc',model_scope=[1],
+                        binding_instances=receptors,target_residue_instances=[1])
         evidence = dict(identity=identity,role='REVIEW',type=dict(primary_class='SMALL_MOLECULE'),
                         qc=dict.fromkeys(('coordinate_identity','experimental_fidelity','topology','partner_scope_qc'),'PASS'),
                         files={'source_mmcif':dict(path='original',sha256='abc')})
@@ -28,8 +30,16 @@ def test_id_only_freeze_routes_from_exact_catalog(tmp_path, monkeypatch):
     from types import SimpleNamespace
     block=gemmi.cif.read_string("data_x\n_exptl.method 'X-RAY DIFFRACTION'\n").sole_block()
     monkeypatch.setattr('apo_c_complex_pilot.open_original',lambda *args:(block,[SimpleNamespace(num=1)],None))
+    monkeypatch.setattr('apo_c_complex_pilot.holo_view',lambda *a, **k: [None]*6
+                        + [['HOLO_TARGET_OR_SITE_ALTERNATIVES'], {'complete': True}])
     assert route(first,db,{},{}) == ('ordinary',[],'REVIEW')
     assert route(second,db,{},{}) == ('complex',[],'REVIEW')
+    issue = {'reason': 'TARGET_MEMBER_HEAVY_ATOMS_UNRESOLVED', 'detail': ['terminal', ['OXT']]}
+    monkeypatch.setattr('apo_c_complex_pilot.holo_view',lambda *a, **k: [None]*6
+                        + [[issue['reason']], {'complete': False, 'issues': [issue]}])
+    fixed_scope = {}
+    assert route(second,db,{},{},scope_evidence=fixed_scope) == ('deferred',[issue['reason']],'REVIEW')
+    assert fixed_scope['source_sha256'] == second['identity']['source_sha256'] and fixed_scope['issues'] == [issue]
     from apo_c_natural_roster import metadata_status
     original=json.loads(db.execute('SELECT error_message FROM run_item WHERE object_id=?',(names[0],)).fetchone()[0])
     assert metadata_status(original,'REVIEW',first['system_uri'])=='ordinary_metadata_eligible'
@@ -47,3 +57,21 @@ def test_cold_budget_is_shared(counts):
     allocations = partition(128,dict(zip(('ordinary','complex'),counts)))
     assert sum(allocations.values())==(128 if any(counts) else 0)
     assert all(v==0 for k,v in zip(counts,allocations.values()) if not k)
+
+
+def test_frozen_scope_tuple_locators_survive_resume(tmp_path):
+    path = tmp_path / 'frozen.json'
+    scope = {'issues': [{'member': ('1.L', 'GLY', '1'), 'missing': ['OXT']}]}
+    fixed(path, scope)
+    fixed(path, scope)
+    with pytest.raises(ValueError, match='frozen input changed'):
+        fixed(path, {'issues': [{'member': ('1.L', 'GLY', '1'), 'missing': ['N']}]})
+def test_consumer_continuation_retains_multiple_independent_gaps():
+    discovery = {"status": "HAS_JOINT_CANDIDATES", "budget_omitted": 2,
+                 "revision_gaps": {"1ABC": "REVISION_RETRY_PENDING"},
+                 "supplement": {"status": "QUERY_RETRY_PENDING"}}
+    by_site = {"first": {"pdb": "2DEF"}, "technical": {"3GHI": "source"}}
+    assert site_continuations(discovery, by_site) == [
+        "query_retry_pending", "revision_metadata", "source_or_readback", "candidate_budget",
+    ]
+    assert site_continuations({"status": "ZERO_CANDIDATES"}, {"technical": {}}) == []

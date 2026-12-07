@@ -34,6 +34,11 @@ def shared_fetch_store(root, fetch_workers, limit, deadline):
     return root / "pinned_fetch"
 
 
+def slot_wait_only(trace):
+    """Exclude proven local waits, while charging interrupted/unknown transactions."""
+    return trace.get("phase") == "QUEUE" and trace.get("http_started") is False
+
+
 def fetch_one(root, pin, archive, limit, deadline, receipts=(), *, cache_only=False, pause=None,
               defer_retry=False, shared_store=None):
     pdb, rev = pin['pdb'], pin['revision']
@@ -138,15 +143,23 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
     if cache_only:
         # A rejected or stale cache entry may still be recoverable from the pinned archive.
         return None
-    used = len(list(store.glob('attempt-*/started.json')))
-    due_file = store / f'attempt-{used:03d}' / 'retry_after.json'
+    attempts = sorted(store.glob('attempt-*/started.json'))
+    local_waits = sum(slot_wait_only(read_json(p.with_name('transfer.json'))) for p in attempts
+                      if p.with_name('transfer.json').is_file())
+    used = len(attempts) - local_waits
+    max_local_waits = 4
+    if local_waits >= max_local_waits and used < limit:
+        return dict(pin, source=None, origin='archive_slot_queue_exhausted', receipt=str(store))
+    number = int(attempts[-1].parent.name.rsplit('-', 1)[1]) if attempts else 0
+    due_file = store / f'attempt-{number:03d}' / 'retry_after.json'
     if defer_retry and used < limit and due_file.is_file():
         due = read_json(due_file)['due_epoch']
         if due > time.time():
             return {'retry_due_epoch': due}
-    for number in range(used + 1, limit + 1):
+    while used < limit and local_waits < max_local_waits:
         if pause is not None and pause():
             return None
+        number += 1
         attempt = store / f'attempt-{number:03d}'
         attempt.mkdir(exist_ok=True)
         started = dict(pdb=pdb, revision=rev, started_utc=now())
@@ -160,7 +173,7 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
             body = attempt / 'downloaded.cif.gz'
             try:
                 headers = archive.request(url, 'get', body, seconds, trace,
-                                          deadline=time.monotonic()+seconds, max_bytes=max_bytes,
+                                          queue_deadline=time.monotonic()+min(seconds, 15), max_bytes=max_bytes,
                                           lease_fds=(lease_fd,))
                 size = body.stat().st_size
                 declared = headers.get('content-length')
@@ -186,17 +199,21 @@ def fetch_locked(pin, store, archive, limit, deadline, receipts, cache_only, pau
         receipt = attempt / 'fetch' / key
         if fetched:
             return adopt(receipt)
+        waited = slot_wait_only(trace)
+        local_waits += waited
+        used += not waited
         if read_json(receipt).get('permanent') or trace.get('http_status') in (404,410) or trace.get('exit_code') == 63:
             break
-        if number < limit:
-            delay = min(number, 3)
+        if used < limit and local_waits < max_local_waits:
+            delay = min(local_waits if waited else used, 3)
             if defer_retry:
                 # Keep the wake time on disk; reclaiming this revision cannot reset its budget.
                 due = datetime.fromisoformat(trace.get('finished_utc') or now()).timestamp() + delay
                 durable_json(attempt / 'retry_after.json', {'due_epoch': due})
                 return {'retry_due_epoch': due}
             time.sleep(delay)
-    return dict(pin, source=None, origin='fetch_incomplete', receipt=str(store))
+    origin = 'archive_slot_queue_exhausted' if used < limit and local_waits >= max_local_waits else 'fetch_incomplete'
+    return dict(pin, source=None, origin=origin, receipt=str(store))
 
 
 def validate_online_bundle():
@@ -281,10 +298,13 @@ def start_worker(controller_pid, metadata_root):
         atexit.register(scope.close)
 
 
-def readback_one(root, sid, pdb):
+def readback_one(root, sid, pdb, *, complete=False):
     # This worker may outlive an abruptly killed controller. The next process
     # must serialize writes to the same site's shared Holo assembly.
-    from verify_apo_c_coordinate_screen import _native_receipt as deliver_pair
+    if complete:
+        from apo_c_complete_site import online_complete_receipt as deliver_pair
+    else:
+        from verify_apo_c_coordinate_screen import _native_receipt as deliver_pair
     with writer_lock(root / 'by_site' / sid.replace(':', '_') / 'deliveries' / '.publish.lock'):
         receipt = publish_pair(root, sid, pdb, deliver_pair)
     return receipt['verified_utc'] if receipt is not None else None
@@ -296,8 +316,6 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                     shared_fetch_root=None, require_independent_first=False, log_worker_metadata=False):
     from apo_c_use_decisions import UsePolicyError, resolve_publication, verified_view
 
-    if complete and async_delivery:
-        raise ValueError("complete-site publication requires the synchronous worker")
     if complete:
         from apo_c_complete_site import complete_screen_job as screen, online_complete_receipt as deliver_pair
     else:
@@ -504,7 +522,8 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 index = min(range(len(readbacks)), key=lambda i: (readbacks[i][0] in first, i))
                 sid, pdb, origin, since = readbacks.pop(index)
                 metrics['export_wait_max_s'] = max(metrics['export_wait_max_s'], time.monotonic()-since)
-                submit(exports, readback_one, 'delivery', pdb, root, sid, pdb, source_kind=(sid,origin))
+                submit(exports, readback_one, 'delivery', pdb, root, sid, pdb, source_kind=(sid,origin),
+                       **({"complete": True} if complete else {}))
             if not stop():
                 while ready and running['screen'] < workers and (not async_delivery or
                         len(readbacks) + running['screen'] + running['delivery'] < export_bound):
@@ -618,6 +637,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
         started_utc=start, finished_utc=now(), elapsed_s=round(time.monotonic()-clock,4), site_relations=len(jobs),
         distinct_pinned_files=distinct_pinned_files, snapshot_hits=snapshot_hits,
         cumulative_gets=sum(bool(t.get('http_started')) for t in transfers),
+        cumulative_slot_queue_timeouts=sum(slot_wait_only(t) for t in transfers),
         cumulative_body_bytes=sum(t.get('bytes_received',0) for t in transfers),
         interrupted_attempts_with_unknown_traffic=len(attempts_started)-len(transfers),
         interrupted_partial_bytes_lower_bound=sum(p.stat().st_size for p in unconfirmed if p.is_file()),
