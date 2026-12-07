@@ -447,7 +447,8 @@ def site_continuations(discovery, by_site):
     pending = [label for label, states in by_reason.items()
                if discovery["status"] in states
                or discovery.get("supplement", {}).get("status") in states]
-    if discovery.get("sequence_query_errors") and "query_retry_pending" not in pending:
+    if (discovery.get("sequence_query_errors") or discovery.get("accession_query_errors")
+            or discovery.get("supplement", {}).get("accession_query_errors")) and "query_retry_pending" not in pending:
         pending.append("query_retry_pending")
     if discovery.get("revision_gaps") or discovery.get("supplement", {}).get("revision_gaps"):
         pending.append("revision_metadata")

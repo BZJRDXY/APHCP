@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 
+import gemmi
 import requests
 
 from apo_c_complete_site import discover_complete
 from apo_c_pilot import cache_get, now, open_catalog, read_json, sha
 from apo_c_site_run import digest, site_name
+from apo_c_site_sources import from_history, sealed_source_receipts, verified_fixed_source_receipts
 from holo_archive_runtime import durable_json, sync_path
 
 
@@ -145,6 +147,48 @@ def revision_records(root, wanted, stop, pool):
     return records,unresolved
 
 
+def fixed_archive_revisions(catalog, wanted, before):
+    """Pin archive-only proposals to verified raw source receipts in the frozen catalog."""
+    catalog = Path(catalog).resolve()
+    versions = {}
+    with closing(readonly(catalog)) as db:
+        for pdb in sorted(wanted):
+            for key, in db.execute(
+                "SELECT object_id FROM run_item WHERE pdb_id=? AND stage='FIXED_SOURCE' "
+                "AND status='PASS' ORDER BY updated_at DESC, object_id DESC", (pdb,),
+            ):
+                prefix = f"wwpdb:{pdb}:"
+                revision = key[len(prefix):] if key.startswith(prefix) else ""
+                fields = revision.split(".")
+                if len(fields) == 2 and all(f.isascii() and f.isdecimal() for f in fields):
+                    versions[pdb] = revision
+                    break
+    paths = sealed_source_receipts(catalog, versions, before)
+    records = {}
+    for pdb, revision in versions.items():
+        proofs, _ = verified_fixed_source_receipts(paths.get(pdb, ()), catalog.parents[3])
+        pin, _ = from_history({"pdb": pdb, "revision": revision}, proofs)
+        if pin is None:
+            continue
+        try:
+            source = gemmi.cif.read(pin["source"][0]).sole_block()
+            methods = [gemmi.cif.as_string(v) for v in source.find_values("_exptl.method")]
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if methods != ["X-RAY DIFFRACTION"]:
+            continue
+        major, minor = map(int, revision.split("."))
+        records[pdb] = {
+            "metadata": {
+                "rcsb_id": pdb, "rcsb_accession_info": {"major_revision": major, "minor_revision": minor},
+                "exptl": [{"method": methods[0]}],
+            },
+            "archived_pin": pin,
+            "response": {"origin": "fixed_holo_catalog", "receipt_sha256": pin["receipt_sha256"]},
+        }
+    return records
+
+
 def ordered_candidates(route):
     order=route.get("candidate_order",sorted(route["entities"]))
     if len(order)!=len(route["entities"]) or set(order)!=set(route["entities"]):
@@ -212,14 +256,22 @@ def freeze_complete_online(root,cfg,stop,roster,supplement_sites=()):
         proposals={sid:[p for p in ordered_candidates(row) if p not in initial[sid]] for sid,row in secondary.items()}
         added={sid:todo[:min(cfg.get("supplement_candidate_limit",0), cfg["candidate_limit"]-len(initial[sid]))]
                for sid,todo in proposals.items()}
-        wanted={p for row in [*initial.values(),*added.values()] for p in row}
-        revision,unresolved=revision_records(root,wanted,stop,pool)
+        archived = {p for sid, rows in initial.items() if routes[sid].get("archived_chain_proposals") for p in rows}
+        online = {p for sid, rows in initial.items() if not routes[sid].get("archived_chain_proposals") for p in rows}
+        online.update(p for rows in added.values() for p in rows)
+        # Keep the live pin when the same entry belongs to an established route.
+        archive_only = archived - online
+        fixed = fixed_archive_revisions(cfg["catalog"], archive_only, cfg.get("cache_before")) if archive_only else {}
+        revision, unresolved = revision_records(root, (archived | online) - fixed.keys(), stop, pool)
+        revision.update(fixed)
     entries={p:row["metadata"] for p,row in revision.items()}
     pins={}
     for p,row in entries.items():
         info=row["rcsb_accession_info"]
         version=f'{info["major_revision"]}.{info["minor_revision"]}'
-        pins[p]={"pdb":p,"revision":version,"source":None,"receipt":None,"origin":"frozen_revision"}
+        pins[p] = revision[p].get("archived_pin") or {
+            "pdb": p, "revision": version, "source": None, "receipt": None, "origin": "frozen_revision",
+        }
     pairs={sid:[p for p in choices+added.get(sid,[]) if p in pins] for sid,choices in initial.items()}
     outcomes={}
     effective={}
@@ -234,8 +286,10 @@ def freeze_complete_online(root,cfg,stop,roster,supplement_sites=()):
             outcomes[sid]["archived_chain_proposals"] = True
         if row.get("sparse_homomer_sequence_proposal"):
             outcomes[sid]["sparse_homomer_sequence_proposal"] = True
-            if row.get("sequence_query_errors"):
-                outcomes[sid]["sequence_query_errors"] = row["sequence_query_errors"]
+        if row.get("sequence_query_errors"):
+            outcomes[sid]["sequence_query_errors"] = row["sequence_query_errors"]
+        if row.get("accession_query_errors"):
+            outcomes[sid]["accession_query_errors"] = row["accession_query_errors"]
         if row.get("sparse_homomer_supplement_deferred"):
             outcomes[sid]["sparse_homomer_supplement_deferred"] = True
         effective[sid]={"entities":{p:row["entities"][p] for p in choices}}

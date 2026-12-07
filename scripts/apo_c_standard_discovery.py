@@ -40,7 +40,7 @@ def readonly(path):
 
 
 @lru_cache(maxsize=8)
-def verify_index(path, expected, size, mtime_ns):
+def verify_index(path, expected, filesystem_signature):
     if sha(path) != expected:
         raise ValueError("archived chain index SHA-256 differs from its registration")
     with closing(readonly(path)) as db:
@@ -52,7 +52,8 @@ def verify_index(path, expected, size, mtime_ns):
 def checked_index(registration):
     path = Path(registration["path"]).resolve(strict=True)
     stat = path.stat()
-    return verify_index(path, registration["sha256"], stat.st_size, stat.st_mtime_ns)
+    identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return verify_index(path, registration["sha256"], identity)
 
 
 def title_cue(db, pdb):
@@ -129,7 +130,7 @@ def build_index(chains, methods, target):
     for batch in parquet.ParquetFile(methods).iter_batches(columns=["entry_pdb_id", "entry_determination_method"]):
         allowed.update(p.upper() for p, m in zip(*(a.to_pylist() for a in batch.columns), strict=True)
                        if p and m == "X-RAY DIFFRACTION")
-    with sqlite3.connect(temporary) as db:
+    with closing(sqlite3.connect(temporary)) as db, db:
         db.executescript("""
             PRAGMA user_version=1;
             CREATE TABLE sequence_chain (

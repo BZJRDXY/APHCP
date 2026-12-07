@@ -91,6 +91,7 @@ def discover_complete(root, sid, *, sequence_only=False):
     """Propose entries from every required side, using exact deposited sequence on accession gaps."""
     case, block, _, view = holo_case(root,sid,allow_aligned_register=aligned_register_enabled(root))
     run_config = read_json(root/"run.json")
+    archived_index = run_config.get("archived_chain_index")
     query_pdb = case["identity"]["pdb_id"]
     mapping,receipt={},None
     if not sequence_only:
@@ -101,6 +102,8 @@ def discover_complete(root, sid, *, sequence_only=False):
             # the failed mapping distinct from an evidenced empty result.
             receipt={"technical_error":str(error)}
     anchors,gaps,queries={},{},{}
+    accession_errors = {}
+    query_failure = None
     accession_hits={}
     mixed_registers={}
     chains = {copy:view[1][copy] for copy,_,_ in case["identity"]["binding_instances"]}
@@ -138,10 +141,16 @@ def discover_complete(root, sid, *, sequence_only=False):
             gaps[copy]="deposited reference and SIFTS disagree"
             continue
         anchors[copy]={"accession":accession,"site":sorted(register.items()),"basis":basis}
-        if accession not in queries:
-            query=rcsb(root,accession)
-            queries[accession]=query
-        accession_hits[copy]=grouped_hits(queries[accession],query_pdb)
+        if accession not in queries and accession not in accession_errors:
+            try:
+                queries[accession] = rcsb(root, accession)
+            except (RcsbPageError, requests.RequestException) as error:
+                if not archived_index:
+                    raise
+                accession_errors[accession] = str(error)
+                query_failure = error
+        if accession in queries:
+            accession_hits[copy] = grouped_hits(queries[accession], query_pdb)
 
     entries=intersect_required_copies(accession_hits) if len(accession_hits)==len(chains) else {}
     primary_status=("REQUIRED_CHAIN_MAPPING_UNRESOLVED" if gaps else
@@ -154,7 +163,6 @@ def discover_complete(root, sid, *, sequence_only=False):
     )
     exact_attempts={}
     sequence_query_errors={}
-    query_failure = None
     side_hits=accession_hits
     defer_sparse = sparse_homomer and read_json(root/"run.json").get("complete_defer_sparse_homomer", False)
     if not entries or mixed_registers or (sparse_homomer and not defer_sparse):
@@ -174,7 +182,7 @@ def discover_complete(root, sid, *, sequence_only=False):
                 try:
                     saved[seq]=exact_deposited_sequence_query(root,seq)
                 except (RcsbPageError, requests.RequestException) as error:
-                    if not entries and not run_config.get("archived_chain_index"):
+                    if not entries and not archived_index:
                         raise
                     if not entries:
                         query_failure = error
@@ -196,8 +204,8 @@ def discover_complete(root, sid, *, sequence_only=False):
             original=set(primary_order)
             order = primary_order + [pdb for pdb in order if pdb not in original]
     archived = False
-    if not entries and not sequence_only and (index := run_config.get("archived_chain_index")):
-        entries, order = archive_candidates(index, run_config["catalog"], block, chains, query_pdb)
+    if not entries and not sequence_only and archived_index:
+        entries, order = archive_candidates(archived_index, run_config["catalog"], block, chains, query_pdb)
         archived = bool(entries)
     if not entries and query_failure is not None:
         raise query_failure
@@ -213,6 +221,7 @@ def discover_complete(root, sid, *, sequence_only=False):
                 accession_only_status=primary_status,sequence_supplement=exact_attempts,
                 **({"sparse_homomer_sequence_proposal": True} if sparse_homomer else {}),
                 **({"sparse_homomer_supplement_deferred": True} if defer_sparse else {}),
+                **({"accession_query_errors": accession_errors} if accession_errors else {}),
                 sequence_query_errors=sequence_query_errors,proposals_by_required_copy={c:len(h) for c,h in side_hits.items()},
                 status=status)
 

@@ -100,3 +100,51 @@ def test_continuation_keeps_existing_first_and_tracks_scientific_hold():
     assert p["tasks"][0]["actions"] == ["recover_source_or_readback","continue_chain_assignments"]
     assert p["tasks"][1]["actions"] == ["recheck_on_new_archive"]
     assert p["tasks"][2]["actions"] == ["review_scientific_evidence"]
+
+
+def test_archive_recovers_proposals_during_accession_api_outage(monkeypatch, tmp_path):
+    import requests
+    import apo_c_complete_site as complete
+
+    chain = SimpleNamespace(accession="P00001", entity="1", author="A",
+                            reference={5: 5}, taxon="9606", sequence=tuple("A" * 45))
+    case = {"identity": {"pdb_id": "1ABC", "binding_instances": [["1.A", "A", "1"]]}}
+    view = [None, {"1.A": chain}, None, None, None, {("1.A", 5)}]
+    monkeypatch.setattr(complete, "holo_case", lambda *a, **k: (case, None, None, view))
+    monkeypatch.setattr(complete, "aligned_register_enabled", lambda *_: True)
+    monkeypatch.setattr(complete, "read_json", lambda *_: {"archived_chain_index": {"x": 1}, "catalog": "fixed"})
+    monkeypatch.setattr(complete, "uniprot_mappings", lambda *_: ({}, {}))
+    def outage(*_):
+        raise requests.ConnectionError("injected outage")
+
+    monkeypatch.setattr(complete, "rcsb", outage)
+    monkeypatch.setattr(complete, "exact_deposited_sequence_query", outage)
+    monkeypatch.setattr(complete, "archive_candidates", lambda *_: ({"2DEF": ["2DEF_1"]}, ["2DEF"]))
+    ans = complete.discover_complete(tmp_path, "holo:1ABC:stub")
+    assert ans["candidate_order"] == ["2DEF"] and ans["archived_chain_proposals"]
+    assert ans["accession_query_errors"] and ans["sequence_query_errors"]
+    monkeypatch.setattr(complete, "archive_candidates", lambda *_: ({}, []))
+    with pytest.raises(requests.ConnectionError):
+        complete.discover_complete(tmp_path, "holo:1ABC:stub")
+
+
+def test_archived_sqlite_replacement_with_preserved_mtime_is_reverified(tmp_path):
+    import os
+    from contextlib import closing
+
+    from apo_c_standard_discovery import checked_index
+
+    live = tmp_path / "live.sqlite"
+    wrong = tmp_path / "replaced.sqlite"
+    for path, value in ((live, "A"), (wrong, "B")):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("PRAGMA user_version=1;CREATE TABLE state(v TEXT);")
+            db.execute("INSERT INTO state VALUES (?)", (value,))
+    pin = {"path": str(live), "sha256": sha(live)}
+    assert checked_index(pin) == live
+    old_time = live.stat()
+    assert wrong.stat().st_size == old_time.st_size
+    os.utime(wrong, ns=(old_time.st_atime_ns, old_time.st_mtime_ns))
+    wrong.replace(live)
+    with pytest.raises(ValueError, match="SHA-256"):
+        checked_index(pin)
