@@ -1,5 +1,6 @@
 """Export assemblies with source atom lineage and experimental-value readback."""
 from collections import Counter, defaultdict
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from math import dist, fsum
 from sys import float_info
@@ -465,7 +466,41 @@ def identity_rows(scope, category, column, keep, source):
     scope[category] = [row for row in rows(source, category) if text(row.get(column)) in keep]
 
 
-def export(path, source, entry, assembly, models, labels, *, complete=False, verify=False, expanded=None, prepared=None, prepared_connections=None):
+def coordinate_roundoff(actual, expected):
+    """Require exact atom rows except for one unit of the deposited export precision."""
+    step = Decimal(1).scaleb(-TRANSFORM_DECIMALS)
+    if len(actual) != len(expected):
+        raise ValueError('CIF atom row count differs')
+    changed = 0
+    maximum = Decimal(0)
+    for observed, selected in zip(actual, expected):
+        if observed == selected:
+            continue
+        if observed.keys() != selected.keys():
+            raise ValueError('CIF atom fields differ')
+        for key, left in observed.items():
+            right = selected[key]
+            if left == right:
+                continue
+            if key not in COORD:
+                raise ValueError('CIF readback changes atom identity or experimental values')
+            try:
+                x, y = Decimal(left), Decimal(right)
+            except InvalidOperation as error:
+                raise ValueError('CIF coordinate is not a finite fixed-precision value') from error
+            if (not x.is_finite() or not y.is_finite()
+                    or x.as_tuple().exponent != -TRANSFORM_DECIMALS
+                    or y.as_tuple().exponent != -TRANSFORM_DECIMALS or abs(x-y) > step):
+                raise ValueError('CIF coordinate differs by more than one serialization unit')
+            changed += 1
+            maximum = max(maximum, abs(x-y))
+    return {"coordinate_values_different": changed, "max_serialization_delta_A": float(maximum)}
+
+
+def export(path, source, entry, assembly, models, labels, *, complete=False, verify=False, expanded=None,
+           prepared=None, prepared_connections=None, verify_assembly_roundoff=False):
+    if verify_assembly_roundoff and not (complete and verify and expanded):
+        raise ValueError('coordinate roundoff check requires verification of an expanded complete Assembly')
     model_ids = {str(m) for m in models}
     if expanded:
         all_atoms, lineage, originals = expanded_atoms(source, expanded) if prepared is None else prepared
@@ -535,8 +570,16 @@ def export(path, source, entry, assembly, models, labels, *, complete=False, ver
     structure = gemmi.make_structure_from_block(disk)
     if [m.num for m in structure] != list(models) or sum(m.count_atom_sites() for m in structure) != len(atoms):
         raise ValueError('Gemmi model numbers or atom count disagree with selected source rows')
-    if text(disk.find_value('_entry.id')) != entry or any(rows(disk, cat) != selected for cat, selected in categories.items()):
-        raise ValueError('CIF readback differs from the selected source rows (atom IDs, geometry, experimental values or topology)')
+    rounding = None
+    if text(disk.find_value('_entry.id')) != entry:
+        raise ValueError('CIF entry identity differs from the fixed original')
+    for category, selected in categories.items():
+        observed = actual if category == ATOM else rows(disk, category)
+        if observed != selected:
+            if category == ATOM and verify_assembly_roundoff:
+                rounding = coordinate_roundoff(observed, selected)
+            else:
+                raise ValueError('CIF readback differs from the selected source rows (atom IDs, geometry, experimental values or topology)')
     disk_links = read_links(rows(disk, CONN), actual, sorted(model_ids, key=int), expanded=bool(expanded))
     disk_pairs = read_pairs(rows(disk, PAIR), actual)
     if disk_links != source_links or disk_pairs != source_pairs:
@@ -577,6 +620,8 @@ def export(path, source, entry, assembly, models, labels, *, complete=False, ver
             'omitted_included_model_labels': sorted({text(r[LABEL]) for r in all_atoms if text(r[MODEL]) in model_ids}-labels),
             'omitted_source_atom_rows': len(all_atoms)-len(atoms), 'altloc_policy': 'all deposited alternatives for selected members/models',
             'named_altloc_atoms': dict(present_alt), 'coordinate_identity': 'PASS', 'experimental_fidelity': 'PASS', 'topology': 'PASS'}
+    if rounding is not None:
+        artifact['coordinate_serialization_readback'] = rounding
     if expanded:
         artifact.update(atom_mapping='CIF _aphcp_atom_source maps each output atom ID to source model and atom_site.id; _aphcp_assembly_instance maps every chain to its original Assembly operation.',
                         output_instances=instances, coordinate_transform_readback=transform_qc,
@@ -590,5 +635,3 @@ def export(path, source, entry, assembly, models, labels, *, complete=False, ver
         artifact['connections'] = [{'source': edge[2], 'output': disk_link}
                                    for edge, disk_link in zip(expanded_links, disk_links)]
     return artifact, actual
-
-

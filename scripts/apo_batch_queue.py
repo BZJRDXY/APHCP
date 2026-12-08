@@ -96,7 +96,7 @@ def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0):
         registration = state / "registration.json"
         env_names = ("APO_POLICY", "APO_POOL", "APO_CACHE", "APO_CACHE_BEFORE",
                      "APO_CANDIDATE_LIMIT", "APO_COLD_LIMIT", "APO_DISPATCH_SECONDS",
-                     "APO_SCREEN_WORKERS", "APO_COMPLETE_CANDIDATE_SECONDS",
+                     "APO_SCREEN_WORKERS", "APO_COMPLETE_CANDIDATE_SECONDS", "APO_GZIP_ASSEMBLIES",
                      "APO_SHARE_COMPLETE_POOL", "APO_HOLO_ROLES_SHA256",
                      "APO_HOLO_SCOPES_SHA256", "APO_PIPELINED_COMPLEX", "APO_YIELD_DOWNLOAD_RETRY",
                      "APO_COMPRESS_SCREEN_EVIDENCE", "APO_SCALE_CONTRACT",

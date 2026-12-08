@@ -75,6 +75,12 @@ def register(args, root):
     review_path=getattr(args,'role_review',None)
     inputs=INPUTS
     role_config={}
+    for flag in ("ordinary_assembly_cache", "sifts_candidate_cache"):
+        if value := getattr(args, flag, None):
+            role_config[flag] = str(value.resolve())
+    if getattr(args, "gzip_assemblies", False):
+        role_config["gzip_assemblies"] = True
+    registration.update(role_config)
     if getattr(args, "compress_screen_evidence", False):
         role_config["compress_screen_evidence"] = True
         registration["compress_screen_evidence"] = True
@@ -233,6 +239,9 @@ def main():
     parser.add_argument("--fetch-seconds",type=float,default=90)
     parser.add_argument("--release-retry-slot",action="store_true")
     parser.add_argument("--compress-screen-evidence",action="store_true")
+    parser.add_argument("--ordinary-assembly-cache", type=Path)
+    parser.add_argument("--sifts-candidate-cache", type=Path)
+    parser.add_argument("--gzip-assemblies", action="store_true")
     parser.add_argument("--candidate-limit",type=int,default=256)
     parser.add_argument("--coordinate-revisions",type=int,required=True)
     parser.add_argument("--discovery-seconds",type=int,required=True)
@@ -282,4 +291,3 @@ def main():
 
 if __name__=="__main__":
     main()
-

@@ -527,7 +527,11 @@ def _native_receipt(root, sid, p):
     if asset_record.is_file() and read_json(asset_record).get("screen_sha256") == fingerprint:
         evidence["materialized_assemblies"] = read_json(asset_record)["materialized_assemblies"]
     else:
-        evidence["materialized_assemblies"] = auto.materialize_candidate(evidence, p, folder, 0, include_routed=routing)
+        assembly_options = {}
+        if cache := cfg.get("ordinary_assembly_cache"):
+            assembly_options = {"assembly_cache": cache, "compress_assembly": cfg.get("gzip_assemblies", False)}
+        evidence["materialized_assemblies"] = auto.materialize_candidate(
+            evidence, p, folder, 0, include_routed=routing, **assembly_options)
     evidence["screen_sha256"] = fingerprint
     durable_json(asset_record, evidence)
     row = {"pdb": p, "evidence_path": str(asset_record)}

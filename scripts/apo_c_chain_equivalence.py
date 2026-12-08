@@ -5,6 +5,7 @@ import argparse
 from collections import defaultdict
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import shutil
 import sys
 import time
@@ -125,22 +126,30 @@ def symmetry_geometry(ci):
     same_label = defaultdict(list)
     for key, (_, label, _) in ci.items():
         same_label[label].append(key)
-    as_observed = {}
+    grouped = {label: (keys, np.asarray([transforms[k][0] for k in keys]),
+                       np.asarray([transforms[k][1] for k in keys]))
+               for label, keys in same_label.items()}
+    deposited = {}
+    identity = SimpleNamespace(transform=gemmi.Transform())
     atom_count = 0
 
     def atoms(key):
         nonlocal atom_count
-        if key in as_observed:
-            return as_observed[key]
-        operator, _, rows = ci[key]
-        mapped = atom_map(rows, operator)
-        # Keep the cache private to this Assembly, with a bound for very large ones.
-        if atom_count + len(mapped) <= 400_000:
-            as_observed[key] = mapped
-            atom_count += len(mapped)
-        return mapped
+        _, _, rows = ci[key]
+        same_source = id(rows)
+        if same_source in deposited:
+            ids, xyz = deposited[same_source]
+        else:
+            mapped = atom_map(rows, identity)
+            ids, xyz = tuple(mapped), np.asarray(list(mapped.values())).reshape(-1, 3)
+            # Assembly copies with the same deposited rows share their atom inventory.
+            if atom_count + len(ids) <= 400_000:
+                deposited[same_source] = ids, xyz
+                atom_count += len(ids)
+        rot, trans = transforms[key]
+        return ids, xyz @ rot.T + trans
 
-    return transforms, same_label, atoms
+    return transforms, grouped, atoms
 
 
 def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, check_deadline=None):
@@ -151,7 +160,7 @@ def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, chec
     _, label2, _ = ci[to_key]
     if label1 != label2:
         raise ValueError('the two chain copies do not arise from the same deposited subchain')
-    transforms, same_label, atoms = symmetry_geometry(ci) if geometry is None else geometry
+    transforms, grouped, atoms = symmetry_geometry(ci) if geometry is None else geometry
     R1, t1 = transforms[from_key]
     R2, t2 = transforms[to_key]
     G = R2 @ np.linalg.inv(R1)
@@ -163,20 +172,31 @@ def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, chec
             check_deadline()
         rot, trans = transforms[key]
         target_rot, target_trans = G @ rot, G @ trans + g
-        matches = [candidate for candidate in same_label[label]
-                   if np.allclose(transforms[candidate][0], target_rot, atol=1e-6)
-                   and np.allclose(transforms[candidate][1], target_trans, atol=1e-6)]
+        keys, matrices, vectors = grouped[label]
+        matching = (np.isclose(matrices, target_rot, atol=1e-6).all(axis=(1, 2))
+                    & np.isclose(vectors, target_trans, atol=1e-6).all(axis=1))
+        matches = [keys[i] for i in np.flatnonzero(matching)]
         if len(matches) != 1:
             raise ValueError(f'Assembly symmetry image is not unique for {key}: {matches}')
         target = matches[0]
         instance_map[key] = target
-        a, b = atoms(key), atoms(target)
-        if set(a) != set(b):
-            raise ValueError(f'atom inventory differs under symmetry for {key}')
-        if a:
-            errors = [np.linalg.norm(G @ a[x] + g - b[x]) for x in a]
-            max_atom_error = max(max_atom_error, float(max(errors)))
-            atom_count += len(errors)
+        a_ids, a = atoms(key)
+        b_ids, b = atoms(target)
+        if a_ids != b_ids:
+            if set(a_ids) != set(b_ids):
+                raise ValueError(f'atom inventory differs under symmetry for {key}')
+            indexes = {atom: i for i, atom in enumerate(b_ids)}
+            b = b[[indexes[atom] for atom in a_ids]]
+        if a_ids:
+            maximum = float(np.linalg.norm(a @ G.T + g - b, axis=1).max())
+            # Keep the original scalar calculation for cutoff-adjacent evidence.
+            if abs(maximum - .001) <= 1e-9:
+                op_a, _, rows_a = ci[key]
+                op_b, _, rows_b = ci[target]
+                old_a, old_b = atom_map(rows_a, op_a), atom_map(rows_b, op_b)
+                maximum = max(float(np.linalg.norm(G @ x + g - old_b[k])) for k, x in old_a.items())
+            max_atom_error = max(max_atom_error, maximum)
+            atom_count += len(a_ids)
     a, b = result_a['_site_atoms'], result_b['_site_atoms']
     if set(a) != set(b):
         raise ValueError('mapped site atom identities differ between assignments')

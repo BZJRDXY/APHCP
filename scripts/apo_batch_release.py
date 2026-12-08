@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -428,6 +429,51 @@ def release(run, feedback, expected_sha, previous=None):
         return summary(index)
 
 
+def publish_ordinary_availability(run, feedback):
+    """Advertise an independently released ordinary lane of an unfinished mixed window."""
+    ordinary = run / "ordinary"
+    release(ordinary, feedback, sha(feedback))
+    bound = {name: sha(run / name) for name in ("dispatch_registration.json", "mixed_routes.json",
+                                               "ordinary/current_consumption.json")}
+    durable_json(run / "ordinary_available.json", {"files": bound})
+
+
+def consume_available(run, selection=None):
+    """Prefer the current complete release, otherwise open only the qualified ordinary lane."""
+    final = run / "current_consumption.json"
+    availability = run / "ordinary_available.json"
+
+    def consume(root):
+        view, policy = current_consumer(root)
+        require(bool(policy.independent_version), "no independent release is registered")
+        if selection is not None:
+            return controlled_locator(root, selection, policy, require_independent=True)
+        return current_index(view, policy, require_independent=True)
+
+    if os.path.lexists(final):
+        return {"state": "SEALED", "result": consume(run)}
+    if (any(run.glob("current_consumption_v*"))
+            or os.path.lexists(run / ".current-consumption-required")):
+        # Never fall back to a previously approved branch after final publication.
+        return {"state": "SEALED", "result": consume(run)}
+    if not os.path.lexists(availability):
+        return {"state": "PENDING", "result": None}
+    snapshot = availability.read_bytes()
+    bound = json.loads(snapshot)["files"]
+    require(set(bound) == {"dispatch_registration.json", "mixed_routes.json",
+                           "ordinary/current_consumption.json"}
+            and all(sha(run / name) == checksum for name, checksum in bound.items()),
+            "ordinary availability no longer matches the current policy or window")
+    result = consume(run / "ordinary")
+    if (os.path.lexists(final) or any(run.glob("current_consumption_v*"))
+            or os.path.lexists(run / ".current-consumption-required")):
+        return {"state": "SEALED", "result": consume(run)}
+    require(availability.read_bytes() == snapshot
+            and sha(run / "ordinary/current_consumption.json") == bound["ordinary/current_consumption.json"],
+            "ordinary availability changed during read")
+    return {"state": "ORDINARY_AVAILABLE", "result": result}
+
+
 def summary(index):
     sites = index["sites"]
     return dict(
@@ -560,6 +606,9 @@ def main():
     r.add_argument("review", type=Path)
     r.add_argument("review_sha256")
     r.add_argument("--previous-pointer")
+    av = commands.add_parser("consume-available")
+    av.add_argument("run", type=Path)
+    av.add_argument("--locator", type=Path)
     x = commands.add_parser("consume")
     x.add_argument("run", type=Path)
     locators = x.add_mutually_exclusive_group()
@@ -609,6 +658,8 @@ def main():
         result = review(run, a.scorer, a.scorer_sha256, a.output)
     elif a.mode == "release":
         result = release(run, a.review, a.review_sha256, a.previous_pointer)
+    elif a.mode == "consume-available":
+        result = consume_available(run, read_json(a.locator) if a.locator else None)
     else:
         view, policy = current_consumer(run)
         require(

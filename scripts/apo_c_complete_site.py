@@ -287,7 +287,41 @@ def placements(points, h, c, independent):
     return full, variants
 
 
-def partner_clearance(structure, copies, model, assignment, projections, elements, *, retain_components=False):
+def assembly_residue_index(copies, check_deadline):
+    """Index observed and zero-occupancy heavy atoms in actual Assembly coordinates."""
+    residues, coordinates, owners = [], [], []
+    for key, (operator, _, members) in copies.items():
+        if check_deadline is not None:
+            check_deadline()
+        for author, residue in members:
+            if residue.is_water():
+                continue
+            observed = positive_heavy(residue, operator)
+            zero = [a for a in residue if a.occ <= 0 and not a.element.is_hydrogen]
+            zero_xyz = [tuple(operator.transform.apply(a.pos)) for a in zero]
+            if not observed and not zero_xyz:
+                continue
+            xyz = [a["xyz"] for a in observed] + zero_xyz
+            owners.extend([len(residues)] * len(xyz))
+            coordinates.extend(xyz)
+            residues.append((key, author, residue, observed, zero, zero_xyz))
+    points = np.asarray(coordinates, dtype=float).reshape(-1, 3)
+    # Nonfinite experimental coordinates take the original path and its ordinary error handling.
+    if not np.isfinite(points).all():
+        return None
+    return cKDTree(points), np.asarray(owners, dtype=np.int64), residues
+
+
+def nearby_assembly_residues(index, probes):
+    tree, owners, residues = index
+    # The exact per-residue tests below still apply their original cutoffs.
+    hits = tree.query_ball_point(probes, 6.00000001)
+    rows = {int(owners[atom]) for group in hits for atom in group}
+    return (residues[i] for i in sorted(rows))
+
+
+def partner_clearance(structure, copies, model, assignment, projections, elements, *,
+                      retain_components=False, residue_index=None):
     """Check all observed nonwater atoms outside the selected receptor copies."""
     selected = set(dict(assignment).values())
     minimum = None
@@ -296,54 +330,62 @@ def partner_clearance(structure, copies, model, assignment, projections, element
     per_projection = None
     zero_contacts = []
     component_clearance = []
-    for key, (operator, _, residues) in copies.items():
-        for author,residue in residues:
-            if residue.is_water() or (key in selected and residue.entity_type==gemmi.EntityType.Polymer):
-                continue
-            atoms = positive_heavy(residue,operator)
-            zero_atoms = [a for a in residue if a.occ <= 0 and not a.element.is_hydrogen]
-            zero_xyz = [tuple(operator.transform.apply(a.pos)) for a in zero_atoms]
-            if zero_xyz:
-                near_zero = all_targets.query(zero_xyz)[0] <= 3.5
-                if any(near_zero):
-                    nearby.append((key,author,str(residue.seqid),residue.name,"ZERO_OCCUPANCY"))
-                    if per_projection is None:
-                        per_projection = [cKDTree(points) for points in projections]
-                    for atom, xyz, match in zip(zero_atoms, zero_xyz, near_zero, strict=True):
-                        if not match:
-                            continue
-                        hits = []
-                        for index, tree in enumerate(per_projection):
-                            distance = float(tree.query(xyz)[0])
-                            if distance <= 3.5:
-                                hits.append({"projection_index": index, "distance_A": distance})
-                        zero_contacts.append({
-                            "copy": key, "author_chain": author, "residue": str(residue.seqid),
-                            "component": residue.name, "atom": atom.name, "altloc": atom.altloc,
-                            "occupancy": atom.occ, "xyz": list(xyz), "projection_hits": hits,
-                        })
-            xyz = [x["xyz"] for x in atoms]
-            if not xyz:
-                continue
-            center_distance = float(min(all_targets.query(xyz)[0]))
-            if center_distance > 6:
-                continue
-            radii = [x["element"] for x in atoms]
-            margins = [steric_margin(pts,elements,xyz,radii) for pts in projections]
-            if any(x is None for x in margins):
-                nearby.append((key,author,str(residue.seqid),residue.name,"UNKNOWN_ATOMIC_SURFACE"))
-                continue
-            low=min(margins)
-            minimum=low if minimum is None else min(minimum,low)
-            if low < 0:
-                nearby.append((key,author,str(residue.seqid),residue.name, [round(x,4) for x in margins]))
-                if retain_components:
-                    component_clearance.append({
+    def scan_residues():
+        for key, (operator, _, residues) in copies.items():
+            for author, residue in residues:
+                if residue.is_water() or (key in selected and residue.entity_type==gemmi.EntityType.Polymer):
+                    continue
+                atoms = positive_heavy(residue,operator)
+                zero_atoms = [a for a in residue if a.occ <= 0 and not a.element.is_hydrogen]
+                zero_xyz = [tuple(operator.transform.apply(a.pos)) for a in zero_atoms]
+                yield key, author, residue, atoms, zero_atoms, zero_xyz
+
+    residues = scan_residues() if residue_index is None else nearby_assembly_residues(
+        residue_index, all_targets.data)
+    for key, author, residue, atoms, zero_atoms, zero_xyz in residues:
+        if key in selected and residue.entity_type == gemmi.EntityType.Polymer:
+            continue
+        if zero_xyz:
+            near_zero = all_targets.query(zero_xyz)[0] <= 3.5
+            if any(near_zero):
+                nearby.append((key,author,str(residue.seqid),residue.name,"ZERO_OCCUPANCY"))
+                if per_projection is None:
+                    per_projection = [cKDTree(points) for points in projections]
+                for atom, xyz, match in zip(zero_atoms, zero_xyz, near_zero, strict=True):
+                    if not match:
+                        continue
+                    hits = []
+                    for index, tree in enumerate(per_projection):
+                        distance = float(tree.query(xyz)[0])
+                        if distance <= 3.5:
+                            hits.append({"projection_index": index, "distance_A": distance})
+                    zero_contacts.append({
                         "copy": key, "author_chain": author, "residue": str(residue.seqid),
-                        "component": residue.name, "entity_type": residue.entity_type.name,
-                        "minimum_center_distance_A": round(center_distance, 4),
-                        "minimum_surface_margin_A": round(low, 4),
+                        "component": residue.name, "atom": atom.name, "altloc": atom.altloc,
+                        "occupancy": atom.occ, "xyz": list(xyz), "projection_hits": hits,
                     })
+        xyz = [x["xyz"] for x in atoms]
+        if not xyz:
+            continue
+        center_distance = float(min(all_targets.query(xyz)[0]))
+        if center_distance > 6:
+            continue
+        radii = [x["element"] for x in atoms]
+        margins = [steric_margin(pts,elements,xyz,radii) for pts in projections]
+        if any(x is None for x in margins):
+            nearby.append((key,author,str(residue.seqid),residue.name,"UNKNOWN_ATOMIC_SURFACE"))
+            continue
+        low=min(margins)
+        minimum=low if minimum is None else min(minimum,low)
+        if low < 0:
+            nearby.append((key,author,str(residue.seqid),residue.name, [round(x,4) for x in margins]))
+            if retain_components:
+                component_clearance.append({
+                    "copy": key, "author_chain": author, "residue": str(residue.seqid),
+                    "component": residue.name, "entity_type": residue.entity_type.name,
+                    "minimum_center_distance_A": round(center_distance, 4),
+                    "minimum_surface_margin_A": round(low, 4),
+                })
     return {"status": EMPTY if not nearby else HOLD, "surface_margin_A":minimum,
             "unresolved_assembly_contacts":nearby, "zero_occupancy_contacts":zero_contacts, "model":model,
             **({"component_clearance": component_clearance} if component_clearance else {})}
@@ -634,7 +676,8 @@ def crystal_environment(structure, method):
 
 def check_assignment(view, structure, copies, assembly, measured, independent=False, *,
                      method="X-RAY DIFFRACTION", local_alignment_policy=None, include_projection_evidence=False,
-                     allow_exact_local_fit=False, neighbor_index=None, check_deadline=None):
+                     allow_exact_local_fit=False, neighbor_index=None, assembly_index=None,
+                     check_deadline=None):
     hi, _, members, points, _, footprint, scope_reasons, target = view
     assignment = measured["assignment"]
     by_holo = Counter(x["holo_instance"] for x in measured.get("site_residues",()))
@@ -756,6 +799,7 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
         assembled = partner_clearance(
             structure, copies, structure[0].num, assignment, geometry, symbols,
             retain_components=include_projection_evidence,
+            residue_index=assembly_index() if assembly_index is not None else None,
         )
         if environment is None:
             alt=chr(0)
@@ -1001,6 +1045,11 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
             check_deadline=check_deadline,
         )
         copies=assembly_instances(cs,assembly,cs[0],include_water=True)
+
+        @lru_cache(maxsize=1)
+        def assembly_index():
+            return assembly_residue_index(copies, check_deadline)
+
         scanned=[]
         for measured in observations.get("assignments",()):
             if check_deadline is not None:
@@ -1009,7 +1058,8 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
             scope_options = {"include_projection_evidence": True} if local_construct and method == "X-RAY DIFFRACTION" else {}
             placed=check_assignment(view,cs,copies,assembly,measured,independent,method=method,
                                     allow_exact_local_fit=allow_exact_local_fit, neighbor_index=neighbor_index,
-                                    check_deadline=check_deadline, **scope_options,**alignment_options)
+                                    assembly_index=assembly_index, check_deadline=check_deadline,
+                                    **scope_options, **alignment_options)
             tested=check_construct_compatibility(placed,measured,hb,cb,hs,cs,view[0],copies,ident["assembly"],assembly)
             if scope_options and (limited := local_construct_footprint(placed,tested,
                     measured | {"holo_assembly":ident["assembly"]},hb,cb,hs,cs,view,copies,assembly)):
@@ -1019,7 +1069,8 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
                 limited, _ = observed
                 checked = check_assignment(limited,cs,copies,assembly,measured,independent,method=method,
                                            include_projection_evidence=True, neighbor_index=neighbor_index,
-                                           check_deadline=check_deadline, **alignment_options)
+                                           assembly_index=assembly_index, check_deadline=check_deadline,
+                                           **alignment_options)
                 checked = check_construct_compatibility(checked,measured,hb,cb,hs,cs,view[0],copies,ident["assembly"],assembly)
                 partial_results.append({
                     "assembly": assembly, "model": cs[0].num, "assignment": measured["assignment"],
@@ -1173,7 +1224,6 @@ def online_complete_receipt(root,sid,pdb):
                             check_deadline=online_candidate_deadline(root, delivery=True))
 
 
-@lru_cache(maxsize=64)
 def holo_reference(root,sid,source_sha,catalog):
     case,_,_,_=holo_case(root,sid)
     assert case["identity"]["source_sha256"]==source_sha
@@ -1284,10 +1334,11 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg,*,check_deadline=None):
                                "assignment": item["required_chain_assignment"], "difference": difference})
             continue
         if item["assembly"] not in done:
-            export_cache = read_json(root / "run.json").get("complete_assembly_cache")
-            if export_cache:
+            export_config = read_json(root / "run.json")
+            if export_cache := export_config.get("complete_assembly_cache"):
                 done[item["assembly"]] = shared_assembly(
                     export_cache, source, pdb, item["assembly"], item["model"], structure, write_assembly,
+                    compress=export_config.get("gzip_assemblies", False),
                 )
             else:
                 done[item["assembly"]] = local_assembly_export(folder, pdb, item["assembly"], structure)

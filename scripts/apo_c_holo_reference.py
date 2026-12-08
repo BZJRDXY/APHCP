@@ -1,6 +1,7 @@
 """Resolve and independently read back an Apo pair's sealed Holo reference."""
 
 import json
+from functools import lru_cache
 from pathlib import Path
 
 import gemmi
@@ -99,14 +100,46 @@ def _inspect(reference):
         else:
             check_reference_file(whole['path'], whole['qc']['sha256'])
             try:
-                full, _ = export(Path(whole['path']), *args, full_labels, complete=True, **options)
+                full, _ = export(Path(whole['path']), *args, full_labels, complete=True,
+                                 **({"verify_assembly_roundoff": True} if expanded else {}), **options)
             except (ValueError, MappingError) as error:
                 raise HoloReferenceFileError(whole['path'], whole['qc']['sha256'],
                                              'HOLO_COMPLETE_ASSEMBLY_READBACK_MISMATCH') from error
             if full['sha256'] != whole['qc']['sha256'] or full['atom_count'] != context['atoms']:
                 raise HoloReferenceFileError(whole['path'], whole['qc']['sha256'],
                                              'HOLO_COMPLETE_ASSEMBLY_READBACK_MISMATCH')
+    if whole is not None and whole['path'] != system['path']:
+        if rounding := full.get('coordinate_serialization_readback'):
+            context['assembly_coordinate_serialization_readback'] = rounding
     return scope, context, observed['atom_count']
+
+
+def reference_signatures(reference):
+    identity = reference["holo_identity"]
+    files = [(reference["holo_original"], identity["source_sha256"])]
+    for name in ("holo_system", "holo_source_mapping"):
+        asset = reference[name]
+        files.append((asset["path"], asset["sha256"]))
+    if whole := reference["holo_assembly"]:
+        files.append((whole["path"], whole["qc"]["sha256"]))
+    stamps = []
+    for path, checksum in dict.fromkeys(files):
+        # Filesystems can report the same stat timestamp for two writes. Validate
+        # the bytes even on a warm hit before reusing the costly semantic audit.
+        check_reference_file(path, checksum)
+        try:
+            info = Path(path).stat()
+        except FileNotFoundError as error:
+            raise HoloReferenceFileError(path, checksum, "HOLO_REFERENCE_MISSING") from error
+        stamps.append((path, checksum, info.st_dev, info.st_ino, info.st_size,
+                       info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(stamps)
+
+
+@lru_cache(maxsize=64)
+def _verified_inspection(reference_json, stamps):
+    # The cache lives in one worker. Cold or changed files still undergo full readback.
+    return _inspect(json.loads(reference_json))
 
 
 def resolve_holo_reference(catalog, case, holo):
@@ -132,8 +165,14 @@ def resolve_holo_reference(catalog, case, holo):
     whole = files.get('complete_assembly')
     if whole and whole.get('readback') == 'PASS' and whole.get('model_scope') == identity['model_scope']:
         reference['holo_assembly'] = {'path': whole['path'], 'qc': {'sha256': whole['sha256']}}
-    scope, context, atoms = _inspect(reference)
-    reference['holo_context'] = context
+    stamps = reference_signatures(reference)
+    scope, context, atoms = _verified_inspection(json.dumps(reference, sort_keys=True), stamps)
+    current = reference_signatures(reference)
+    if stamps != current:
+        path, checksum, *_ = next(after for before, after in zip(stamps, current, strict=True)
+                                  if before != after)
+        raise HoloReferenceFileError(path, checksum, "HOLO_REFERENCE_CHANGED_DURING_READBACK")
+    reference['holo_context'] = json.loads(json.dumps(context))
     reference['holo_system']['scope'] = scope
     if scope == 'complete_assembly' and reference['holo_assembly'] is None:
         reference['holo_assembly'] = {'path': system['path'], 'qc': {'sha256': system['sha256']}}

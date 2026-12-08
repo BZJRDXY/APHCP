@@ -349,6 +349,15 @@ def current_decisions(root, path=None, *, expected=None, required=False):
 def current_consumer(root, decisions=None):
     """Reopen the registered curation view at consumption time, including retained locators."""
     root = root.resolve()
+    # Early locators may retain the ordinary lane's original path. Once the
+    # mixed window has a final release, revalidate those against its policy.
+    child = root.parent if root.name.startswith("current_consumption_v") else root
+    mixed = child.parent
+    if (child.name == "ordinary" and (mixed / "ordinary_available.json").is_file()
+            and (os.path.lexists(mixed / "current_consumption.json")
+                 or any(mixed.glob("current_consumption_v*"))
+                 or os.path.lexists(mixed / ".current-consumption-required"))):
+        return current_consumer(mixed)
     local = root / "current_consumption.json"
     local_required = root / ".current-consumption-required"
     inline = (os.path.lexists(local) or os.path.lexists(local_required)

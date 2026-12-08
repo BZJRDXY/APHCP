@@ -414,6 +414,7 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
             "max_asymmetric_unit_atoms": 200000,
             "max_assembly_instances": max_assembly_instances,
             "review_native_ends": config.get("review_native_ends", False),
+            "sifts_candidate_cache": config.get("sifts_candidate_cache"),
         }
         if proof and proof["sequence_span_overrides"]:
             cfg["sequence_span_overrides"] = proof["sequence_span_overrides"]

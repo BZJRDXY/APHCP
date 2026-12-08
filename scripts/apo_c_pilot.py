@@ -267,10 +267,53 @@ def plinder_instance_match(row, identity, instances, source_revision, block):
     return 'CHAIN_HINT'
 
 
-def uniprot_mappings(run, pdb):
-    body, info = cache_get(run, f'sifts/{pdb.lower()}',
-                           f'https://www.ebi.ac.uk/pdbe/api/mappings/uniprot/{pdb.lower()}',
-                           accepted=(200, 204, 404))
+def commit_sifts_response(base, body, info):
+    packed = base.with_suffix(".gz")
+    if packed.exists():
+        if gzip.decompress(packed.read_bytes()) != body:
+            raise ValueError("uncommitted SIFTS body differs from the verified response")
+    else:
+        publish_bytes(packed, gzip.compress(body))
+    write_json(base.with_suffix(".json"), info)
+
+
+def candidate_sifts_response(run, pdb, revision, cache_root):
+    """Reuse a complete positive response within an explicitly frozen dispatch."""
+    entry = pdb.lower()
+    name = f"sifts/{entry}"
+    url = f"https://www.ebi.ac.uk/pdbe/api/mappings/uniprot/{entry}"
+    if cache_root is None or revision is None:
+        return cache_get(run, name, url, accepted=(200, 204, 404))
+    if not re.fullmatch(r"[0-9]+\.[0-9]+", revision) or not re.fullmatch(r"[a-z0-9]{4}", entry):
+        raise ValueError("candidate SIFTS cache requires a frozen PDB revision")
+    name = f"sifts-pinned/{entry}-v{revision.replace('.', '-')}"
+    if (run / "http" / (name + ".json")).is_file():
+        return cache_get(run, name, url, accepted=(200, 204, 404))
+    from apo_c_site_run import writer_lock
+    cached = Path(cache_root) / entry / revision
+    # Path.with_suffix would discard the minor revision, so use a separate file stem.
+    base = cached / "mapping"
+    with writer_lock(cached / "writer.lock"):
+        if base.with_suffix(".json").is_file():
+            body, info = _cached_response(base, (200,), None)
+            if info.get("pdb_revision") != revision or info.get("url") != url:
+                raise ValueError("shared SIFTS response differs from the requested revision or endpoint")
+            local = run / "http" / name
+            with writer_lock(local.with_suffix(".lock")):
+                if local.with_suffix(".json").is_file():
+                    return _cached_response(local, (200, 204, 404), None)
+                commit_sifts_response(local, body, dict(info, shared_sifts_cache=True))
+            return body, info | {"shared_sifts_cache": True}
+        body, info = cache_get(run, name, url, accepted=(200, 204, 404))
+        if info["status"] == 200:
+            mappings = json.loads(body).get(entry, {}).get("UniProt", {})
+            if isinstance(mappings, dict) and mappings:
+                commit_sifts_response(base, body, dict(info, pdb_revision=revision))
+        return body, info
+
+
+def uniprot_mappings(run, pdb, *, revision=None, candidate_cache=None):
+    body, info = candidate_sifts_response(run, pdb, revision, candidate_cache)
     if info['status'] == 404:
         if json.loads(body).get('message') != 'Requested endpoint does not contain any data':
             raise RuntimeError(f'unexpected PDBe 404 response for {pdb}')

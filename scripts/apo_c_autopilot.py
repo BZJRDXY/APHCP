@@ -463,7 +463,9 @@ def inspect_candidate(run, case, prepared, pdb, origins, config, original=None):
                    and str(e['entity_id']) not in config.get('verify_fixed_identity_entities', ())]
     if needs_sifts:
         try:
-            mappings, info = apo_c_pilot.uniprot_mappings(run, pdb)
+            cache = config.get("sifts_candidate_cache")
+            mapping_options = {"revision": wanted, "candidate_cache": cache} if cache else {}
+            mappings, info = apo_c_pilot.uniprot_mappings(run, pdb, **mapping_options)
             result['candidate_sifts_request'] = info
             for entity in result.get('entities', []):
                 if entity.get('common_uniprot'):
@@ -561,7 +563,8 @@ def coordinate_readback_candidate(observation, include_routed):
     return observation.get('readback_route') in {ROUTE, COFACTOR, CONFORMERS, MIXED, NONMETAL}
 
 
-def materialize_candidate(evidence, pdb, directory, limit, *, include_routed=False):
+def materialize_candidate(evidence, pdb, directory, limit, *, include_routed=False,
+                          assembly_cache=None, compress_assembly=False):
     observations = [o for e in evidence.get('entities', []) for o in e.get('assembly_observations', [])
                     if o.get('status') == 'ACTUAL_CONTACTS_MEASURED']
     accepted = {o['assembly'] for o in observations if coordinate_readback_candidate(o, include_routed)}
@@ -569,8 +572,15 @@ def materialize_candidate(evidence, pdb, directory, limit, *, include_routed=Fal
     selected = sorted(accepted) + sorted(measured - accepted)[:max(0, limit - len(accepted))]
     assets = []
     if selected:
-        candidate = gemmi.read_structure(evidence['candidate_source']['path'])
+        source = evidence['candidate_source']
+        candidate = gemmi.read_structure(source['path'])
         for assembly in selected:
+            if assembly_cache is not None:
+                from apo_c_assembly_cache import shared_assembly
+                physical = shared_assembly(assembly_cache, source, pdb, assembly, candidate[0].num,
+                                           candidate, apo_c_pair.write_assembly, compress=compress_assembly)
+                assets.append({"assembly": assembly, **physical})
+                continue
             out = directory / f'{pdb}_assembly_{assembly}.cif'
             attempt = 1
             while out.exists():

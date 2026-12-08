@@ -60,6 +60,10 @@ def test_all_placements_check_zero_occupancy(monkeypatch, reverse, method, atom_
     assert result["target_state_decisions"][0]["crystal_status"] == (
         complete.EMPTY if method == "X-RAY DIFFRACTION" else "NOT_APPLICABLE_NONCRYSTALLOGRAPHIC"
     )
+    indexed = complete.check_assignment(
+        view, structure, copies, "1", measured, method=method,
+        assembly_index=lambda: complete.assembly_residue_index(copies, None))
+    assert indexed == result
     contacts = result["assembly"]["zero_occupancy_contacts"]
     if expected == complete.HOLD:
         contact, = contacts
@@ -77,6 +81,9 @@ def test_positive_occupancy_prefilter_uses_all_placements(reverse):
     result = complete.partner_clearance(None, copies, 1, [("X", "Y")], two_projections(reverse), ["C"])
     assert result["status"] == complete.EMPTY
     assert result["surface_margin_A"] == pytest.approx(5.7 - 2 * gemmi.Element("C").vdw_r)
+    indexed = complete.assembly_residue_index(copies, None)
+    assert complete.partner_clearance(None, copies, 1, [("X", "Y")], two_projections(reverse),
+                                      ["C"], residue_index=indexed) == result
 
 
 def test_same_assignment_cannot_inherit_a_different_repair():

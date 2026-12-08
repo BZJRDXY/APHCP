@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 
-from apo_batch_release import require, release, sealed
+from apo_batch_release import publish_ordinary_availability, require, release, sealed
 from apo_c_natural_roster import QC
 from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
@@ -251,6 +251,10 @@ def batch(root, freeze, name):
         require(value in ('0','1'), f'{env} must be 0 or 1')
         if value == '1':
             opts[key] = True
+    gzip = os.getenv("APO_GZIP_ASSEMBLIES", "0")
+    require(gzip in ("0", "1"), "APO_GZIP_ASSEMBLIES must be 0 or 1")
+    if gzip == "1":
+        opts["gzip_assemblies"] = True
     scale = os.getenv("APO_SCALE_CONTRACT", "0")
     require(scale in ("0", "1"), "APO_SCALE_CONTRACT must be 0 or 1")
     archive, archive_sha = os.getenv("APO_ARCHIVED_CHAIN_INDEX"), os.getenv("APO_ARCHIVED_CHAIN_INDEX_SHA256")
@@ -261,8 +265,12 @@ def batch(root, freeze, name):
         settings = {
             "complete_measure_bounded_prefix": True,
             "apo_title_reserve": 4,
-            "complete_assembly_cache": str(root.parent / "complete_assembly_assets"),
+            "complete_assembly_cache": str(root.parent / "assembly_assets"),
         }
+        opts["ordinary_assembly_cache"] = settings["complete_assembly_cache"]
+        opts["sifts_candidate_cache"] = str(root.parent / "sifts_candidate_cache" / sha(freeze))
+        if opts.get("gzip_assemblies"):
+            settings["gzip_assemblies"] = True
         if archive:
             bound = {"path": archive, "sha256": archive_sha}
             settings["archived_chain_index"] = {"path": str(checked_index(bound)), "sha256": archive_sha}
@@ -314,8 +322,14 @@ def batch(root, freeze, name):
                    '--discovery-seconds',min(1800,seconds[key]//2),
                    '--dispatch-seconds',seconds[key],*opts_role,
                    *(['--release-retry-slot'] if opts.get('yield_download_retry') else []),
-                   *(['--compress-screen-evidence'] if opts.get('compress_screen_evidence') else []))
+                   *(['--compress-screen-evidence'] if opts.get('compress_screen_evidence') else []),
+                   *(['--ordinary-assembly-cache', opts['ordinary_assembly_cache'],
+                      '--sifts-candidate-cache', opts['sifts_candidate_cache']]
+                     if opts.get('ordinary_assembly_cache') else []),
+                   *(['--gzip-assemblies'] if opts.get('gzip_assemblies') else []))
             invoke(opts['review_python'],'apo_batch_release.py','review',child,opts['scorer'],opts['scorer_sha'],child/'independent.json')
+            if not (root / 'current_consumption.json').exists():
+                publish_ordinary_availability(root, child / 'independent.json')
         else:
             screen_complex(child, cohort, opts, budgets[key], seconds[key], roles, scopes, binding)
             invoke(sys.executable,'apo_mixed_review.py',child,opts['scorer'],opts['scorer_sha'],child/'independent.json')
