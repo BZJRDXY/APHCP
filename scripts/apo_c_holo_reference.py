@@ -7,7 +7,7 @@ import gemmi
 
 from apo_c_pair import revision
 from apo_c_pilot import open_catalog, read_json, sha
-from holo_source_mapping import assembly_instances
+from holo_source_mapping import MappingError, assembly_instances
 from holo_v1_export import describe_instances, export, output_label
 
 
@@ -98,9 +98,14 @@ def _inspect(reference):
                 raise ValueError('Holo system does not cover the referenced complete Assembly')
         else:
             check_reference_file(whole['path'], whole['qc']['sha256'])
-            full, _ = export(Path(whole['path']), *args, full_labels, complete=True, **options)
+            try:
+                full, _ = export(Path(whole['path']), *args, full_labels, complete=True, **options)
+            except (ValueError, MappingError) as error:
+                raise HoloReferenceFileError(whole['path'], whole['qc']['sha256'],
+                                             'HOLO_COMPLETE_ASSEMBLY_READBACK_MISMATCH') from error
             if full['sha256'] != whole['qc']['sha256'] or full['atom_count'] != context['atoms']:
-                raise ValueError('sealed Holo complete Assembly differs from the fixed source')
+                raise HoloReferenceFileError(whole['path'], whole['qc']['sha256'],
+                                             'HOLO_COMPLETE_ASSEMBLY_READBACK_MISMATCH')
     return scope, context, observed['atom_count']
 
 

@@ -942,6 +942,8 @@ def main():
     parser.add_argument("--complete-candidate-limit", type=int, default=256)
     parser.add_argument("--complete-supplement-candidates",type=int,default=0,
                         help="on resume, add one bounded exact-sequence pass for fully screened zero-first sites")
+    parser.add_argument("--complete-candidate-seconds", type=int, default=180,
+                        help="cooperative time budget for each complete-site measurement or delivery")
     parser.add_argument("--complete-network-revisions", type=int, default=128)
     parser.add_argument("--complete-wall-seconds", type=int, default=14400)
     control = parser.add_mutually_exclusive_group()
@@ -1019,13 +1021,15 @@ def main():
                     from apo_c_complete_online import complete_online
                     if (args.resolve_sealed_originals or args.fetch_order!="priority"
                             or args.fetch_workers>4 or args.max_fetch_attempts>2 or args.fetch_deadline>90
-                            or min(args.complete_candidate_limit,args.complete_wall_seconds) < 1
+                            or min(args.complete_candidate_limit,args.complete_wall_seconds,args.complete_candidate_seconds) < 1
+                            or args.workers > 32
                             or min(args.complete_network_revisions,args.complete_supplement_candidates)<0):
                         parser.error("complete-site online mode requires fixed priority, at most four lanes and two 90-second attempts")
                     settings=dict(workers=args.workers,fetch_workers=args.fetch_workers,fetch_attempts=args.max_fetch_attempts,
                         fetch_deadline=args.fetch_deadline,cache_runs=str(args.apo_cache_runs.resolve()) if args.apo_cache_runs else None,
                         network_revision_limit=args.complete_network_revisions,candidate_limit=args.complete_candidate_limit,
                         wall_seconds=args.complete_wall_seconds,cache_before=args.apo_cache_before,
+                        candidate_seconds=args.complete_candidate_seconds,
                         supplement_candidate_limit=args.complete_supplement_candidates)
                     if args.shared_fetch_root is not None:
                         settings['shared_fetch_root'] = str(args.shared_fetch_root.resolve())

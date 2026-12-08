@@ -94,13 +94,21 @@ def position(transform, atom):
     return gemmi.Position(v.x, v.y, v.z)
 
 
-def neighbors(structure, model_id, probes, radius, selected_label, selected_transform, *,
-              polymers_only=False, assembly_transforms=(), retained=None, probe_elements=(), selected_copies=()):
-    """Group deposited neighbors by a single actual residue or polymer image."""
-    model = next(model for model in structure if model.num == model_id)
+def build_neighbor_index(structure, model_id, radius):
     if not structure.cell.is_crystal() or not structure.find_spacegroup():
         return None
-    search = gemmi.NeighborSearch(model, structure.cell, radius).populate(include_h=False)
+    model = next(model for model in structure if model.num == model_id)
+    return model, gemmi.NeighborSearch(model, structure.cell, radius).populate(include_h=False)
+
+
+def neighbors(structure, model_id, probes, radius, selected_label, selected_transform, *,
+              polymers_only=False, assembly_transforms=(), retained=None, probe_elements=(), selected_copies=(),
+              index=None):
+    """Group deposited neighbors by a single actual residue or polymer image."""
+    index = build_neighbor_index(structure, model_id, radius) if index is None else index
+    if index is None:
+        return None
+    model, search = index
     groups = {}
     assembly_by_label = {}
     selection = {selected_label: [selected_transform]} if selected_label is not None else {}
@@ -224,8 +232,25 @@ def close_surface_intrusion(groups):
 
 
 
+def cached_candidate_neighbors(structure, model_id, operator, selected_copies, index, check_deadline):
+    """Reuse exact queries within one chain assignment, including their element filters."""
+    @lru_cache(maxsize=128)
+    def lookup(shape, coordinates, elements):
+        if check_deadline is not None:
+            check_deadline()
+        return neighbors(structure, model_id, np.frombuffer(coordinates).reshape(shape),
+                         3.6, None, operator.transform, probe_elements=elements,
+                         selected_copies=selected_copies, index=index())
+
+    def inspect(points, elements):
+        xyz = np.ascontiguousarray(points, dtype=np.float64)
+        return lookup(xyz.shape, xyz.tobytes(), tuple(elements))
+
+    return inspect
+
+
 def candidate_neighborhood(structure, observation, operator, placed, rmsd, *, retained=None,
-                           additional_fits=(), selected_copies=()):
+                           additional_fits=(), selected_copies=(), lookup=None):
     if not placed or rmsd is None or not isfinite(rmsd):
         return {"status": "UNMEASURED", "groups": []}
     evidence = []
@@ -233,6 +258,8 @@ def candidate_neighborhood(structure, observation, operator, placed, rmsd, *, re
         alt, probes, *fields = target
         elements = fields[0] if fields else ()
         def inspect(points):
+            if lookup is not None:
+                return lookup(points, elements)
             return neighbors(structure, observation["model"], points, 3.6, observation.get("label_asym"),
                              operator.transform, retained=retained, probe_elements=elements,
                              selected_copies=selected_copies)

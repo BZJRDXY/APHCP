@@ -240,7 +240,7 @@ def main():
     args=parser.parse_args()
     if not re.fullmatch(r"smoke|natural_(?:0[1-9]|10)|part_[0-9]{6}", args.batch):
         parser.error("batch must be smoke, natural_01..10, or part_NNNNNN")
-    if (not 1<=args.workers<=12 or not 1<=args.fetch_workers<=4 or not 1<=args.attempts<=2
+    if (not 1<=args.workers<=32 or not 1<=args.fetch_workers<=4 or not 1<=args.attempts<=2
             or not 0<args.fetch_seconds<=90 or args.coordinate_revisions<0 or args.candidate_limit<1
             or not 0<args.discovery_seconds<args.dispatch_seconds):
         parser.error("invalid ordinary dispatch resource envelope")

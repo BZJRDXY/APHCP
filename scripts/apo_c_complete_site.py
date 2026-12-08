@@ -4,6 +4,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from itertools import product
 from math import isclose
+from time import monotonic, time
 from pathlib import Path
 
 import gemmi
@@ -24,9 +25,9 @@ from apo_c_pilot import RcsbPageError, now, read_json, rcsb, sha, uniprot_mappin
 from apo_c_science import compare_construct, compare_deposited_site_variant, complete_altlocs, component_key, end_segments_only
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_site_guard import (
-    NEIGHBORHOOD_VERSION, candidate_neighborhood, steric_margin,
+    NEIGHBORHOOD_VERSION, build_neighbor_index, cached_candidate_neighbors, candidate_neighborhood, steric_margin,
 )
-from apo_c_site_run import digest, outside_xray_scope, site_path, writer_lock
+from apo_c_site_run import CompleteCandidateTimeout, digest, outside_xray_scope, site_path, writer_lock
 from apo_c_target_scope import observed_target_view
 from apo_c_standard_discovery import archive_candidates
 from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
@@ -43,6 +44,27 @@ HOLD = "NEIGHBORHOOD_OVERLAP_UNRESOLVED"
 OUT = "OBSERVED_COMPETING_NEIGHBORHOOD"
 COMPLETE_READBACK_EVIDENCE_VERSION = "complete-site-projection-readback-v2"
 READBACK_TOLERANCE_A = 0.0001
+
+
+def candidate_deadline(seconds, stop_epoch=None):
+    end = monotonic() + seconds
+    if stop_epoch is not None:
+        end = min(end, monotonic() + stop_epoch - time())
+
+    def check():
+        if monotonic() >= end:
+            raise CompleteCandidateTimeout(CompleteCandidateTimeout.reason)
+    return check
+
+
+def online_candidate_deadline(root, *, delivery=False):
+    policy = root / "online_policy.json"
+    if policy.is_file():
+        settings = read_json(policy)
+        seconds = settings["options"].get("candidate_seconds")
+        if seconds is not None:
+            return candidate_deadline(seconds, None if delivery else settings["stop_epoch"])
+    return None
 
 
 @lru_cache(maxsize=16)
@@ -612,7 +634,7 @@ def crystal_environment(structure, method):
 
 def check_assignment(view, structure, copies, assembly, measured, independent=False, *,
                      method="X-RAY DIFFRACTION", local_alignment_policy=None, include_projection_evidence=False,
-                     allow_exact_local_fit=False):
+                     allow_exact_local_fit=False, neighbor_index=None, check_deadline=None):
     hi, _, members, points, _, footprint, scope_reasons, target = view
     assignment = measured["assignment"]
     by_holo = Counter(x["holo_instance"] for x in measured.get("site_residues",()))
@@ -726,6 +748,8 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
     state_decisions = []
     zero_occupancy_by_state = []
     for state in states:
+        if check_deadline is not None:
+            check_deadline()
         indices=state["indices"]
         geometry=[fit[indices] for fit in fits]
         symbols=[elements[i] for i in indices]
@@ -736,12 +760,15 @@ def check_assignment(view, structure, copies, assembly, measured, independent=Fa
         if environment is None:
             alt=chr(0)
             selected_copies = [(copies[key][1], copies[key][0].transform) for key in selected]
+            lookup = (cached_candidate_neighbors(structure, structure[0].num, anchor,
+                                                 selected_copies, neighbor_index, check_deadline)
+                      if neighbor_index is not None else None)
             observations = [
                 candidate_neighborhood(
                     structure, {"model":structure[0].num}, anchor, [(alt, placed, symbols)],
                     measured["local_pocket_ca_rmsd_A"],
                     additional_fits=[{alt: xyz} for i, xyz in enumerate(geometry) if i != j],
-                    selected_copies=selected_copies,
+                    selected_copies=selected_copies, lookup=lookup,
                 )
                 for j, placed in enumerate(geometry)
             ]
@@ -894,7 +921,10 @@ def local_construct_footprint(result, tested, measured, hb, cb, hs, cs, view, co
         "scope":LOCAL_CONSTRUCT_SCOPE}
 
 
-def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *, independent=False, selected_assemblies=None):
+def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *,
+            independent=False, selected_assemblies=None, check_deadline=None):
+    if check_deadline is not None:
+        check_deadline()
     if outside_xray_scope(metadata) and metadata.get("complete_method_scope")!="REVIEWED_ELECTRON_MICROSCOPY":
         return dict(status="SCOPE",reason="EXPERIMENT_METHOD_OUTSIDE_TESTED_SCOPE",system_id=sid,pdb=pdb)
     if not pin.get("source"):
@@ -956,21 +986,30 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
         raise ValueError("complete_allow_exact_local_fit must be a Boolean")
     if type(local_construct) is not bool:
         raise ValueError("complete_construct_footprint must be a Boolean")
+    @lru_cache(maxsize=1)
+    def neighbor_index():
+        return build_neighbor_index(cs, cs[0].num, 3.6)
+
     reports, candidates = [], []
     for assembly in assemblies:
+        if check_deadline is not None:
+            check_deadline()
         observations = inspect_observation(
             view, hs, cb, cs, cs[0], assembly, assignment_budget,
             allow_aligned_register=aligned_register,
             measure_bounded_prefix=run_config.get("complete_measure_bounded_prefix", False),
+            check_deadline=check_deadline,
         )
         copies=assembly_instances(cs,assembly,cs[0],include_water=True)
         scanned=[]
         for measured in observations.get("assignments",()):
+            if check_deadline is not None:
+                check_deadline()
             alignment_options = {"local_alignment_policy": local_alignment_policy} if local_alignment_policy else {}
             scope_options = {"include_projection_evidence": True} if local_construct and method == "X-RAY DIFFRACTION" else {}
             placed=check_assignment(view,cs,copies,assembly,measured,independent,method=method,
-                                    allow_exact_local_fit=allow_exact_local_fit,
-                                    **scope_options,**alignment_options)
+                                    allow_exact_local_fit=allow_exact_local_fit, neighbor_index=neighbor_index,
+                                    check_deadline=check_deadline, **scope_options,**alignment_options)
             tested=check_construct_compatibility(placed,measured,hb,cb,hs,cs,view[0],copies,ident["assembly"],assembly)
             if scope_options and (limited := local_construct_footprint(placed,tested,
                     measured | {"holo_assembly":ident["assembly"]},hb,cb,hs,cs,view,copies,assembly)):
@@ -979,7 +1018,8 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
             if observed is not None:
                 limited, _ = observed
                 checked = check_assignment(limited,cs,copies,assembly,measured,independent,method=method,
-                                           include_projection_evidence=True,**alignment_options)
+                                           include_projection_evidence=True, neighbor_index=neighbor_index,
+                                           check_deadline=check_deadline, **alignment_options)
                 checked = check_construct_compatibility(checked,measured,hb,cb,hs,cs,view[0],copies,ident["assembly"],assembly)
                 partial_results.append({
                     "assembly": assembly, "model": cs[0].num, "assignment": measured["assignment"],
@@ -1062,7 +1102,7 @@ def complete_configuration_digest(root):
 
 
 
-def measure_one(args):
+def measure_one(args, *, check_deadline=None):
     root,sid,pdb,pin,metadata,assignment_budget,assembly_budget=args
     folder=site_path(root,sid)/"screen"/pdb
     result=folder/"screen.json"
@@ -1099,7 +1139,10 @@ def measure_one(args):
         if previous>=4:
             return "TECHNICAL"
         try:
-            row=measure(root,sid,pdb,pin,metadata,assignment_budget,assembly_budget)
+            budget = {"check_deadline": check_deadline} if check_deadline is not None else {}
+            row=measure(root,sid,pdb,pin,metadata,assignment_budget,assembly_budget,**budget)
+            if check_deadline is not None:
+                check_deadline()
         except (OSError,ValueError,RuntimeError,np.linalg.LinAlgError) as error:
             row=dict(status="TECHNICAL",reason=str(error),system_id=sid,pdb=pdb)
         # A change while reading is retryable even when the returned measurement succeeded.
@@ -1114,7 +1157,8 @@ def measure_one(args):
 def complete_screen_job(job):
     root,sid,pdb,_,pin,metadata,_ = job
     cfg=read_json(root/"complete_inputs.json")
-    status = measure_one((root,sid,pdb,pin,metadata,cfg["max_assignments"],cfg["max_assemblies"]))
+    status = measure_one((root,sid,pdb,pin,metadata,cfg["max_assignments"],cfg["max_assemblies"]),
+                         check_deadline=online_candidate_deadline(root))
     return sid,pdb,status
 
 
@@ -1125,7 +1169,8 @@ def online_complete_receipt(root,sid,pdb):
     check_reference_file(original["path"],original["sha256"])
     pins={pdb:{"revision":original["revision"],"source":[original["path"],original["sha256"],
               Path(original["path"]).stat().st_size,original["revision"]]}}
-    return complete_receipt(root,sid,pdb,pins,read_json(root/"metadata.json"),cfg)
+    return complete_receipt(root,sid,pdb,pins,read_json(root/"metadata.json"),cfg,
+                            check_deadline=online_candidate_deadline(root, delivery=True))
 
 
 @lru_cache(maxsize=64)
@@ -1194,7 +1239,7 @@ def local_assembly_export(folder, pdb, assembly, structure):
     return {"path": str(asset), "qc": qc}
 
 
-def complete_receipt(root,sid,pdb,pins,metadata,cfg):
+def complete_receipt(root,sid,pdb,pins,metadata,cfg,*,check_deadline=None):
     site=site_path(root,sid)
     p=site/"screen"/pdb/"screen.json"
     measured=read_json(p)
@@ -1207,12 +1252,15 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg):
         for source,digest in receipt["file_sha256"].items():
             check_reference_file(source,digest)
         return receipt
+    if check_deadline is not None:
+        check_deadline()
     case,_,_,_=holo_case(root,sid)
     ref,ref_audit=holo_reference(root,sid,case["identity"]["source_sha256"],cfg["catalog"])
     requested={o["assembly"] for o in measured["candidate_copies"]}
     holo_case.cache_clear()
     reread=measure(root,sid,pdb,pins[pdb],metadata[pdb],cfg["max_assignments"],cfg["max_assemblies"],
-                   independent=True,selected_assemblies=requested)
+                   independent=True,selected_assemblies=requested,
+                   **({"check_deadline": check_deadline} if check_deadline is not None else {}))
     def key(o):
         return (o["assembly"],o["model"],tuple(map(tuple,o["required_chain_assignment"])))
     confirmed={key(o):o for o in reread.get("candidate_copies",())}
@@ -1227,6 +1275,8 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg):
            for field in ("target_members", "target_scope")):
         raise DeliveryGeometryRejected("complete target identity or scope differs on original readback")
     for item in measured["candidate_copies"]:
+        if check_deadline is not None:
+            check_deadline()
         final=confirmed.get(key(item))
         difference=complete_readback_difference(item["measurement"], final["measurement"] if final else None)
         if difference is not None:
@@ -1273,6 +1323,8 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg):
     receipt = dict(system_id=sid,pdb=pdb,screen_sha256=sha(p),verified_utc=now(),records=records,audits=audits,
                    assets=assets,file_sha256=file_sha256,complete_site_configuration_sha256=complete_configuration_digest(root),
                    **({"readback_mismatches": mismatches} if mismatches else {}))
+    if check_deadline is not None:
+        check_deadline()
     durable_json(old,receipt)
     return receipt
 

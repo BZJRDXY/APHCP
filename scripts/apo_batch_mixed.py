@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+from time import time
 import re
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from apo_batch_release import require, release, sealed
 from apo_c_natural_roster import QC
 from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
-from apo_c_site_run import site_path, writer_lock
+from apo_c_site_run import CompleteCandidateTimeout, site_path, writer_lock
 from apo_c_standard_discovery import checked_index
 from apo_c_use_decisions import current_decisions, current_index
 from holo_archive_runtime import durable_json
@@ -138,7 +139,8 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
     if (root / 'dispatch_closeout.json').is_file():
         sealed(root)
         return
-    args = ['--complete-sites', '--fetch-missing', '--workers', '8', '--fetch-workers', '4',
+    args = ['--complete-sites', '--fetch-missing', '--workers', opts['workers'], '--fetch-workers', '4',
+            '--complete-candidate-seconds', opts['candidate_seconds'],
             '--max-fetch-attempts', '2', '--fetch-deadline', '90', '--complete-network-revisions', budget,
             '--complete-candidate-limit', opts['limit'], '--complete-wall-seconds', seconds,
             '--complete-supplement-candidates', '8',
@@ -157,7 +159,8 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
                                 'screened_with_supplement_continuation'),
             f"complex dispatch incomplete: {screen['state']}")
     initial = root / 'complete_initial_closeout.json'
-    if initial.is_file() and screen.get('phase') == 'initial':
+    if (initial.is_file() and screen.get('phase') == 'initial'
+            and time() < read_json(root / 'online_policy.json')['stop_epoch']):
         from apo_c_complete_online import supplement_plan
         plan = supplement_plan(root, read_json(initial),
                                {"supplement_candidate_limit": 8, "defer_sparse_homomer": True})
@@ -179,6 +182,7 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
         entry = outcomes[sid]
         issues = dict(entry.get('revision_gaps', {}))
         measurements, blockers, limited, incomplete = {}, set(), {}, []
+        slow = []
         local = site_path(root, sid)
         for pdb in read_json(root / 'complete_pairs.json')[sid]:
             path = local / 'screen' / pdb / 'screen.json'
@@ -195,11 +199,17 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
             evidence_types = [k for k in ('observed_target_evidence','construct_footprint_evidence') if row.get(k)]
             if evidence_types:
                 limited[pdb] = dict(screen_sha256=sha(path), evidence_fields=evidence_types)
-            if row['status'] == 'TECHNICAL' or (local/'deliveries'/(pdb+'.technical.json')).is_file():
-                issues[pdb] = row.get('reason') or 'DELIVERY_TECHNICAL'
+            receipt = local/'deliveries'/(pdb+'.technical.json')
+            if row['status'] == 'TECHNICAL' or receipt.is_file():
+                reason = read_json(receipt).get('reason') if receipt.is_file() else row.get('reason')
+                issues[pdb] = reason or 'DELIVERY_TECHNICAL'
+                if reason == CompleteCandidateTimeout.reason:
+                    slow.append(pdb)
         by_site[sid] = dict(technical=issues, measurements=measurements,
                             holo_blockers=sorted(blockers), limited_evidence=limited,
                             assignment_budget_candidates=incomplete)
+        if slow:
+            by_site[sid]['candidate_time_budget'] = sorted(slow)
     inputs = {p:sha(root / p) for p in ('samples.json','run.json','complete_holo_inputs.json','use_decisions.json',
                                          'holo_role_review.json','reviewed_holo_complete_scope.json')}
     fixed(root / 'dispatch_registration.json', dict(inputs=inputs))
@@ -227,7 +237,9 @@ def batch(root, freeze, name):
                 pool=os.environ['APO_POOL'], cutoff=os.environ['APO_CACHE_BEFORE'], scorer=os.environ['APO_SCORER'],
                 scorer_sha=os.environ['APO_SCORER_SHA256'], review_python=os.environ['APO_REVIEW_PYTHON'],
                 limit=int(os.getenv('APO_CANDIDATE_LIMIT', '256')), cold=int(os.getenv('APO_COLD_LIMIT', '128')),
-                wall=int(os.getenv('APO_DISPATCH_SECONDS', '14400')))
+                wall=int(os.getenv('APO_DISPATCH_SECONDS', '14400')),
+                workers=int(os.getenv('APO_SCREEN_WORKERS', '8')),
+                candidate_seconds=int(os.getenv('APO_COMPLETE_CANDIDATE_SECONDS', '180')))
     share_complete_pool = os.getenv('APO_SHARE_COMPLETE_POOL', '0')
     require(share_complete_pool in ('0', '1'), 'APO_SHARE_COMPLETE_POOL must be 0 or 1')
     if share_complete_pool == '1':
@@ -255,7 +267,9 @@ def batch(root, freeze, name):
             bound = {"path": archive, "sha256": archive_sha}
             settings["archived_chain_index"] = {"path": str(checked_index(bound)), "sha256": archive_sha}
         opts["complete_scale_settings"] = settings
-    require(opts['cold'] >= 0 and opts['limit'] >= 1 and opts['wall'] >= 200, 'invalid resource budget')
+    require(opts['cold'] >= 0 and opts['limit'] >= 1 and opts['wall'] >= 200
+            and 1 <= opts['workers'] <= 32 and 1 <= opts['candidate_seconds'] <= opts['wall'],
+            'invalid resource budget')
     require(sha(Path(opts['scorer'])) == opts['scorer_sha'], 'scorer fingerprint differs')
     policy = read_json(Path(opts['policy']))
     fixed(root / 'use_decisions.json', policy)
@@ -296,7 +310,8 @@ def batch(root, freeze, name):
             invoke(sys.executable, 'apo_c_ordinary_dispatch.py', child, '--freeze',directory/'freeze.json',
                    '--batch',name,'--policy',root/'use_decisions.json','--shared-pool',opts['pool'],
                    '--cache-runs',opts['cache'],'--cache-before',opts['cutoff'],'--coordinate-revisions',budgets[key],
-                   '--candidate-limit',opts['limit'],'--discovery-seconds',min(1800,seconds[key]//2),
+                   '--candidate-limit',opts['limit'],'--workers',opts['workers'],
+                   '--discovery-seconds',min(1800,seconds[key]//2),
                    '--dispatch-seconds',seconds[key],*opts_role,
                    *(['--release-retry-slot'] if opts.get('yield_download_retry') else []),
                    *(['--compress-screen-evidence'] if opts.get('compress_screen_evidence') else []))

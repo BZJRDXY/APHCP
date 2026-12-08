@@ -386,6 +386,8 @@ def release(run, feedback, expected_sha, previous=None):
                         **({"route": routes[sid]["branch"]} if routes else {}),
                         **({'holo_ligand_role':site['holo_ligand_role']} if 'holo_ligand_role' in site else {}),
                         technical_relations=len(by_site["technical"]),
+                        **({"candidate_time_budget": by_site["candidate_time_budget"]}
+                           if by_site.get("candidate_time_budget") else {}),
                         program_measurements=len(by_site["measurements"]),
                         qualified_pairs=site["qualified_pairs"],
                         qualified_copies=site["qualified_copies"],
@@ -452,7 +454,10 @@ def site_continuations(discovery, by_site):
         pending.append("query_retry_pending")
     if discovery.get("revision_gaps") or discovery.get("supplement", {}).get("revision_gaps"):
         pending.append("revision_metadata")
-    if by_site["technical"]:
+    slow = set(by_site.get("candidate_time_budget", ()))
+    if slow:
+        pending.append("candidate_time_budget")
+    if by_site["technical"].keys() - slow:
         pending.append("source_or_readback")
     if by_site.get("assignment_budget_candidates"):
         pending.append("assignment_budget")
@@ -471,6 +476,7 @@ def continuation_plan(ledger, dispatch_sha256, ledger_sha256):
         "source_or_readback": "recover_source_or_readback",
         "candidate_budget": "continue_candidate_budget",
         "assignment_budget": "continue_chain_assignments",
+        "candidate_time_budget": "retry_timed_out_candidates",
     }
     idle = {"ZERO_JOINT_CANDIDATES", "ZERO_CANDIDATES", "OBSERVED_EMPTY"}
     tasks = []
@@ -491,6 +497,8 @@ def continuation_plan(ledger, dispatch_sha256, ledger_sha256):
                 "system_id": site["system_id"], "actions": actions,
                 "preserve_released_first": state == "QUALIFIED_COMPLETE",
                 "discovery": site["discovery"], "state": state,
+                **({"timed_out_candidates": site["candidate_time_budget"]}
+                   if site.get("candidate_time_budget") else {}),
             })
     return {"dispatch_sha256": dispatch_sha256, "site_outcomes_sha256": ledger_sha256, "tasks": tasks}
 

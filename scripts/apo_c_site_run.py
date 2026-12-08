@@ -38,6 +38,10 @@ def site_path(root, system_id):
     return root / 'by_site' / site_name(system_id)
 
 
+class CompleteCandidateTimeout(TimeoutError):
+    reason = "COMPLETE_CANDIDATE_TIME_BUDGET"
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 

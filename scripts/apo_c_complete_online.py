@@ -211,13 +211,22 @@ def complete_online(root, options, *, resume):
         if optional_pause:
             # A bounded optional search cannot withhold an otherwise sealed primary inventory.
             state="screened_with_supplement_continuation"
-        if (not finished or stop()) and not optional_pause:
-            state="wall_budget_exhausted" if time.time()>=registered["stop_epoch"] else "paused"
-        elif phase=="initial" and search_state!="discovery_pending" and not baseline.is_file():
+        at_deadline = time.time() >= registered["stop_epoch"]
+        if not optional_pause and (not finished or stop()):
+            if pause.exists():
+                state = "paused"
+            elif at_deadline and (root / "complete_inputs.json").is_file():
+                # The candidate view is frozen. Unfinished relationships remain
+                # technical gaps in the ledger, and completed copies can publish.
+                state = "screened_with_source_gaps"
+            else:
+                state = "paused"
+        if (state.startswith("screened") and phase=="initial"
+                and search_state!="discovery_pending" and not baseline.is_file()):
             durable_json(baseline,dict(frozen_utc=now(),index=index,initial_outcomes=outcomes,query_gaps=gaps,
                 source_or_delivery_gaps=source_gaps,candidate_snapshot=read_json(root/"complete_inputs.json")["candidate_snapshot"],
                 coordinate_cost=read_json(root/"source_delivery_cost.json"),**metadata_cost(root)))
-        elif phase=="supplement":
+        elif state.startswith("screened") and phase=="supplement":
             durable_json(root/"complete_supplement_closeout.json",dict(updated_utc=now(),index=index,query_gaps=gaps,
                 source_or_delivery_gaps=source_gaps,coordinate_cost=read_json(root/"source_delivery_cost.json"),
                 candidate_snapshot=read_json(root/"complete_inputs.json")["candidate_snapshot"],

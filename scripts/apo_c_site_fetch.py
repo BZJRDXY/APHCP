@@ -239,6 +239,7 @@ class DeliveryGeometryRejected(ValueError):
 def publish_pair(root, sid, pdb, deliver_pair):
     from apo_c_use_decisions import UsePolicyError, resolve_publication
     from apo_c_holo_reference import HoloReferenceFileError
+    from apo_c_site_run import CompleteCandidateTimeout
 
     folder = root / 'by_site' / sid.replace(':', '_')
     rejected = folder / 'deliveries' / (pdb + '.rejected.json')
@@ -246,6 +247,7 @@ def publish_pair(root, sid, pdb, deliver_pair):
     fingerprint = sha(folder / 'screen' / pdb / 'screen.json')
     if rejected.is_file() and read_json(rejected).get('screen_sha256') == fingerprint:
         return None
+    technical.parent.mkdir(parents=True, exist_ok=True)
     try:
         resolve_publication(root)
         receipt = deliver_pair(root, sid, pdb)
@@ -256,11 +258,14 @@ def publish_pair(root, sid, pdb, deliver_pair):
                         or receipt["screen_sha256"] != fingerprint):
             raise ValueError("late receipt does not match the submitted observation")
         view = policy.receipt(receipt) if receipt is not None else None
-    except (HoloReferenceFileError, UsePolicyError) as error:
+    except (HoloReferenceFileError, UsePolicyError, CompleteCandidateTimeout) as error:
         previous = read_json(technical) if technical.is_file() else {}
-        details = error.as_receipt() if isinstance(error, UsePolicyError) else {
-            'status': 'RETRYABLE_TECHNICAL', 'reason': error.reason, 'path': error.path,
-            'expected_sha256': error.expected_sha256}
+        if isinstance(error, UsePolicyError):
+            details = error.as_receipt()
+        else:
+            details = {'status': 'RETRYABLE_TECHNICAL', 'reason': error.reason}
+            if isinstance(error, HoloReferenceFileError):
+                details.update(path=error.path, expected_sha256=error.expected_sha256)
         durable_json(technical, dict(details, system_id=sid, pdb=pdb, screen_sha256=fingerprint,
                                     updated_utc=now(), attempts=previous.get('attempts', 0) + 1))
         return None
@@ -619,7 +624,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     write_json(next_attempt(root / 'cost_history' / 'dispatch_metrics.json'), metrics)
     durable_json(root / 'dispatch_metrics.json', metrics)
     paused = bool(cache_pending or ready or cold)
-    if not paused:
+    if not paused or complete:
         durable_json(root / 'resolved_sources.json', resolved)
     attempts_started = run_attempts()
     transfer_paths = [p.with_name('transfer.json') for p in attempts_started]

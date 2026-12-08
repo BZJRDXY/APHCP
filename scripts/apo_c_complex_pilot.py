@@ -10,7 +10,7 @@ import gemmi
 import numpy as np
 from scipy.spatial import cKDTree
 
-from apo_c_chain_equivalence import assignment_evidence, symmetry_proof
+from apo_c_chain_equivalence import assignment_evidence, symmetry_geometry, symmetry_proof
 from apo_c_discovery_routes import composite_source_taxa, organism_id, polymer_sequence
 from apo_c_pair import atom_pos, ca, exact_construct_containment, get_sequence, reference_positions, revision, sequence_map
 from apo_c_pilot import now, read_json, sha, write_json
@@ -283,7 +283,7 @@ def joint_geometry_constraint(hi, ci, identities, footprint, mapping):
     return compatible
 
 def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_assignments, *,
-                        allow_aligned_register=False, measure_bounded_prefix=False):
+                        allow_aligned_register=False, measure_bounded_prefix=False, check_deadline=None):
     hi, identities, _, ligand, _, footprint, _ = holo_data[:7]
     ci = assembly_instances(cs, assembly, model, include_water=True)
     candidate_keys = {key: chain_key(cb, cs, label, rows, allow_aligned_register=allow_aligned_register)
@@ -321,6 +321,8 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
                 else "INJECTIVE_ASSIGNMENT_OR_INTERCHAIN_GEOMETRY",**identity_report}
     measured = []
     for assignment in assignments:
+        if check_deadline is not None:
+            check_deadline()
         try:
             row = assignment_evidence(assignment, holo_structure, cs, cb, hi, ci, ligand,
                                       candidate_model_num=model.num, sequence_mappings=sequence_mappings,
@@ -377,6 +379,7 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
 
     equivalence = []
     classes = []
+    geometry = None
     for i, observation in enumerate(measured):
         group = None
         if 'measurement_gap' not in observation:
@@ -384,8 +387,13 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
                 representative = measured[candidates[0]]
                 if 'measurement_gap' in representative:
                     continue
+                if check_deadline is not None:
+                    check_deadline()
+                if geometry is None:
+                    geometry = symmetry_geometry(ci)
                 try:
-                    proof = symmetry_proof(ci, assignments[candidates[0]], assignments[i], representative, observation)
+                    proof = symmetry_proof(ci, assignments[candidates[0]], assignments[i], representative, observation,
+                                           geometry=geometry, check_deadline=check_deadline)
                 except (ValueError, np.linalg.LinAlgError):
                     continue
                 if (representative['site_residues_with_missing_or_different_atoms']

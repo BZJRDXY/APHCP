@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
 from pathlib import Path
 import shutil
@@ -118,30 +119,58 @@ def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand, *,
                 {'_locally_projected_target': local_projected} if local_probe else {})
 
 
-def symmetry_proof(ci, first, second, result_a, result_b):
+def symmetry_geometry(ci):
+    """Prepare one immutable Assembly for multiple exact symmetry checks."""
+    transforms = {key: matrix(op) for key, (op, _, _) in ci.items()}
+    same_label = defaultdict(list)
+    for key, (_, label, _) in ci.items():
+        same_label[label].append(key)
+    as_observed = {}
+    atom_count = 0
+
+    def atoms(key):
+        nonlocal atom_count
+        if key in as_observed:
+            return as_observed[key]
+        operator, _, rows = ci[key]
+        mapped = atom_map(rows, operator)
+        # Keep the cache private to this Assembly, with a bound for very large ones.
+        if atom_count + len(mapped) <= 400_000:
+            as_observed[key] = mapped
+            atom_count += len(mapped)
+        return mapped
+
+    return transforms, same_label, atoms
+
+
+def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, check_deadline=None):
     qkey = first[0][0]
     from_key = dict(first)[qkey]
     to_key = dict(second)[qkey]
-    op1, label1, _ = ci[from_key]
-    op2, label2, _ = ci[to_key]
+    _, label1, _ = ci[from_key]
+    _, label2, _ = ci[to_key]
     if label1 != label2:
         raise ValueError('the two chain copies do not arise from the same deposited subchain')
-    R1, t1 = matrix(op1)
-    R2, t2 = matrix(op2)
+    transforms, same_label, atoms = symmetry_geometry(ci) if geometry is None else geometry
+    R1, t1 = transforms[from_key]
+    R2, t2 = transforms[to_key]
     G = R2 @ np.linalg.inv(R1)
     g = t2 - G @ t1
     instance_map = {}
     max_atom_error, atom_count = 0.0, 0
-    for key, (operator, label, rows) in ci.items():
-        rot, trans = matrix(operator)
-        matches = [candidate for candidate, (op2, label2, _) in ci.items()
-                   if label == label2 and np.allclose(matrix(op2)[0], G @ rot, atol=1e-6)
-                   and np.allclose(matrix(op2)[1], G @ trans + g, atol=1e-6)]
+    for key, (_, label, _) in ci.items():
+        if check_deadline is not None:
+            check_deadline()
+        rot, trans = transforms[key]
+        target_rot, target_trans = G @ rot, G @ trans + g
+        matches = [candidate for candidate in same_label[label]
+                   if np.allclose(transforms[candidate][0], target_rot, atol=1e-6)
+                   and np.allclose(transforms[candidate][1], target_trans, atol=1e-6)]
         if len(matches) != 1:
             raise ValueError(f'Assembly symmetry image is not unique for {key}: {matches}')
         target = matches[0]
         instance_map[key] = target
-        a, b = atom_map(rows, operator), atom_map(ci[target][2], ci[target][0])
+        a, b = atoms(key), atoms(target)
         if set(a) != set(b):
             raise ValueError(f'atom inventory differs under symmetry for {key}')
         if a:
