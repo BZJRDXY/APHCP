@@ -1,5 +1,10 @@
 """Whole-target chemistry and observation from a frozen first-model assembly."""
 from collections import defaultdict
+from functools import lru_cache
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
 from itertools import pairwise, product
 from math import prod
 from math import dist
@@ -70,7 +75,27 @@ def carboxyl_atom_evidence(component, bonds, observed):
 
 
 
-def fixed_target_scope(block, instances, identity):
+@lru_cache(maxsize=4)
+def load_target_ccd(path, digest):
+    """Load a frozen subset of CCD definitions without supplying coordinates."""
+    raw = Path(path).read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError("target CCD snapshot fingerprint differs")
+    snapshot = json.loads(raw)
+    if (snapshot.get("schema") != "wwpdb_ccd_target_definitions_v1"
+            or not re.fullmatch("[a-f0-9]{64}", snapshot.get("source_sha256", ""))
+            or not snapshot.get("version") or not isinstance(snapshot.get("components"), dict)):
+        raise ValueError("invalid target CCD snapshot")
+    for code, definition in snapshot["components"].items():
+        atoms, bonds = definition["heavy_atoms"], definition["bonds"]
+        if (not code or not atoms or any(not isinstance(a, str) or not a for a in atoms)
+                or atoms != sorted(set(atoms))
+                or any(len(bond) != 3 or not all(isinstance(v, str) and v for v in bond) for bond in bonds)):
+            raise ValueError("invalid target CCD component definition")
+    return snapshot
+
+
+def fixed_target_scope(block, instances, identity, *, target_ccd=None):
     """Validate the entire registered target, including non-polymeric branch numbering."""
     members, points = target_members(block, instances, identity)
     by_key = {member_key(m): m for m in members}
@@ -82,6 +107,20 @@ def fixed_target_scope(block, instances, identity):
     chain_termini=set()
     chemistry=[]
     ccd_bonds=table(block,"_chem_comp_bond.")
+    embedded = {code: ccd_heavy_atoms(block, code) for code in {m["component"] for m in members}}
+    fallback = {}
+    if target_ccd and all(m["entity_type"] == str(gemmi.EntityType.Polymer) for m in members):
+        snapshot = load_target_ccd(target_ccd["path"], target_ccd["sha256"])
+        for component, observed_definition in embedded.items():
+            if not observed_definition and component in snapshot["components"]:
+                fallback[component] = definition = snapshot["components"][component]
+                if not any(x["comp_id"] == component for x in ccd_bonds):
+                    ccd_bonds.extend({"comp_id": component, "atom_id_1": first, "atom_id_2": second,
+                                      "value_order": order} for first, second, order in definition["bonds"])
+        if fallback:
+            context["component_dictionary"] = {"version": snapshot["version"],
+                "source_sha256": snapshot["source_sha256"], "snapshot_sha256": target_ccd["sha256"],
+                "fallback_components": sorted(fallback)}
 
     def issue(reason, detail):
         context["issues"].append({"reason": reason, "detail": detail})
@@ -208,10 +247,13 @@ def fixed_target_scope(block, instances, identity):
         if seen != set(by_key):
             issue("COMPLETE_TARGET_CONNECTION_GRAPH_UNRESOLVED", sorted(set(by_key)-seen))
     for key, member in by_key.items():
-        expected = set(ccd_heavy_atoms(block, member["component"]) or ()) - leaving[key]
+        component = member["component"]
+        expected = set(embedded[component] or fallback.get(component, {}).get("heavy_atoms", ())) - leaving[key]
         observed = set(member["observed_heavy_atom_names"])
         missing=expected-observed
-        if not expected or missing:
+        if not expected:
+            issue("TARGET_MEMBER_EXPECTED_ATOMS_UNAVAILABLE", key)
+        elif missing:
             issue("TARGET_MEMBER_HEAVY_ATOMS_UNRESOLVED",[key,sorted(missing)])
         if missing=={"OXT"}:
             deps=[name for name in ("CA","C","O") if name in observed]
@@ -241,8 +283,12 @@ OBSERVED_SCOPE_ISSUES = frozenset({
 })
 
 
-def observed_target_view(block, identity, view):
+def observed_target_view(block, identity, view, *, terminal_oxygen=False):
     """Select an explicitly bounded observed subset without changing the complete target."""
+    if terminal_oxygen:
+        terminal = observed_peptide_terminus(view)
+        if terminal is not None:
+            return terminal
     instances, chains, members, points, coords, footprint, reasons, target = view
     if (target["complete"] or len(members) != 1 or target["edges"] or target["deposited_connections"]
             or {issue["reason"] for issue in target["issues"]} - OBSERVED_SCOPE_ISSUES
@@ -281,3 +327,91 @@ def observed_target_view(block, identity, view):
     limited = target | {"complete": True, "issues": [], "target_conformers": states}
     reduced_reasons = [reason for reason in reasons if reason not in OBSERVED_SCOPE_ISSUES]
     return (instances, chains, [selected], points, coords, footprint, reduced_reasons, limited), scope
+
+
+def observed_peptide_terminus(view):
+    """Measure only observed target atoms when an otherwise complete peptide lacks OXT."""
+    instances, chains, members, points, coords, footprint, reasons, target = view
+    if (target["complete"] or len(members) < 2
+            or any(m["entity_type"] != str(gemmi.EntityType.Polymer) for m in members)
+            or {issue["reason"] for issue in target["issues"]} - OBSERVED_SCOPE_ISSUES
+            or set(reasons) - OBSERVED_SCOPE_ISSUES - {"HOLO_TARGET_OR_SITE_ALTERNATIVES"}):
+        return None
+    missing = [(i, set(m["complete_component_scope"]) - set(m["observed_heavy_atom_names"]))
+               for i, m in enumerate(members)]
+    missing = [(i, names) for i, names in missing if names]
+    if len(missing) != 1 or missing[0][1] != {"OXT"}:
+        return None
+    i = missing[0][0]
+    member = members[i]
+    key = member_key(member)
+    if not any(tuple(e["member"]) == key and e["status"] == "PEPTIDE_C_TERMINAL_OXT_UNOBSERVED"
+               and e["ccd_carboxyl_supported"] for e in target.get("terminal_chemistry", ())):
+        return None
+    selected = list(members)
+    selected[i] = member | {"complete_component_scope": sorted(set(member["complete_component_scope"]) - {"OXT"})}
+    states, problem = alternate_target_states(selected, target["edges"])
+    if problem:
+        return None
+    scope = {"definition": OBSERVED_SCOPE, "target_member": list(key), "label_asym": member["label_asym"],
+             "unassessed_deposited_heavy_atoms": ["OXT"], "complete_target_clearance": False,
+             "terminal_oxygen_only": True,
+             "observed_atoms_by_state": [{"member_altlocs": s["member_altlocs"], "atom_count": len(s["indices"])}
+                                         for s in states]}
+    limited = target | {"complete": True, "issues": [], "target_conformers": states}
+    reduced = [r for r in reasons if r not in OBSERVED_SCOPE_ISSUES]
+    return (instances, chains, selected, points, coords, footprint, reduced, limited), scope
+
+def build_target_ccd_snapshot(freeze, source, source_sha256, version, output):
+    """Extract definitions for the components of a sealed Holo-only roster."""
+    from holo_m2_chemtype import cif_blocks
+    from holo_archive_runtime import durable_json
+    from holo_candidate_batch import sha256 as file_sha256
+
+    if output.exists() or not version or file_sha256(source) != source_sha256:
+        raise ValueError("choose a fresh output and a verified CCD source")
+    manifest = json.loads(freeze.read_bytes())
+    wanted = set()
+    for name, digest in manifest["files"].items():
+        if not re.fullmatch(r"part_[0-9]{6}\.json", name):
+            raise ValueError("invalid frozen Holo roster name")
+        path = freeze.parent / name
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError("frozen Holo roster fingerprint differs")
+        for case in json.loads(raw):
+            members = case["identity"]["target_residue_instances"]
+            if len(members) > 1:
+                wanted.update(row[-1] for row in members)
+    components = {}
+    if wanted:
+        for code, lines in cif_blocks(source):
+            if code not in wanted or code in components:
+                continue
+            block = gemmi.cif.read_string("".join(lines)).sole_block()
+            atoms = ccd_heavy_atoms(block, code)
+            if not atoms:
+                continue
+            components[code] = {"heavy_atoms": atoms, "bonds": [
+                [row["atom_id_1"], row["atom_id_2"], row["value_order"]]
+                for row in table(block, "_chem_comp_bond.")]}
+            if components.keys() == wanted:
+                break
+    durable_json(output, {"schema": "wwpdb_ccd_target_definitions_v1", "version": version,
+                          "source_sha256": source_sha256, "components": components})
+    return {"components": len(components), "absent_components": sorted(wanted - components.keys()),
+            "sha256": file_sha256(output)}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=build_target_ccd_snapshot.__doc__)
+    parser.add_argument("freeze", type=Path)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("source_sha256")
+    parser.add_argument("version")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(build_target_ccd_snapshot(args.freeze, args.source, args.source_sha256,
+                                              args.version, args.output), sort_keys=True))

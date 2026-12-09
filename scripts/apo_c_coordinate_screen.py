@@ -513,7 +513,8 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
             experiment = decision["candidate_experiment"]
             conflict = experiment["status"] == "CONFLICT" or experiment.get("preparation_conflicts_or_unresolved_additions")
             for _, observation in observations:
-                if routing and nearby_copy_can_be_measured(observation):
+                if routing and nearby_copy_can_be_measured(
+                        observation, allow_three_anchor=config.get("review_three_anchor_neighbor", False)):
                     observation["readback_route"] = ROUTE
                 elif conformers and preparation_allows_conformer_readback(experiment) and candidate_conformer_route(observation):
                     observation["readback_route"] = CONFORMERS

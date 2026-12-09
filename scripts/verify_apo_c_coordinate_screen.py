@@ -455,7 +455,7 @@ def _native_receipt(root, sid, p):
     policy = current_decisions(root)
     cfg = read_json(root / "run.json")
     flags = ("review_native_ends", "review_peripheral_context", "review_deep_overlap", "review_site_variants",
-             "review_candidate_conformers")
+             "review_candidate_conformers", "review_three_anchor_neighbor")
     manifest = root / "site_inputs.json"
     frozen = read_json(manifest) if manifest.is_file() else {}
     if any(frozen.get(k, False) != cfg.get(k, False) for k in flags):
@@ -466,6 +466,8 @@ def _native_receipt(root, sid, p):
         fingerprints = frozen["code_sha256"]
         modules = ("verify_apo_c_coordinate_screen", "apo_c_use_decisions", "apo_c_site_guard",
                    "apo_c_component_routes", "apo_c_pair", "apo_c_science")
+        if cfg.get("review_three_anchor_neighbor"):
+            modules += ("apo_c_copy_route",)
         if cfg.get("review_candidate_conformers"):
             modules += ("apo_c_complete_site", "apo_c_complex_pilot", "apo_c_target_scope",
                         "apo_c_chain_equivalence", "apo_c_local_alignment")

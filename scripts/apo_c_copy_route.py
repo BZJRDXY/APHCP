@@ -6,7 +6,7 @@ REVIEW_REASONS = {"NONWATER_CONTACT_IN_MAPPED_SITE", "ALTERNATE_CONFORMATIONS_RE
 ROUTE = "MEASURE_COMPLETE_COPY_NEIGHBORHOOD"
 
 
-def nearby_copy_can_be_measured(observation):
+def nearby_copy_can_be_measured(observation, *, allow_three_anchor=False):
     decision = observation["decision"]
     reasons = set(decision.get("reasons", ()))
     if (observation["status"] != "ACTUAL_CONTACTS_MEASURED" or decision["status"] != "REVIEW"
@@ -19,10 +19,14 @@ def nearby_copy_can_be_measured(observation):
         return False
     neighbors = decision["unresolved_nonwater_contacts"]
     rmsd = decision["local_ca_rmsd_A"]
+    count = decision["local_alignment_ca_count"]
+    minimum = (3 if allow_three_anchor and len(rows) == count == 3
+               and decision["identity_basis"] == "SAME_DEPOSITED_CONSTRUCT_AND_SITE" else 4)
     return (bool(neighbors) and all(row["kind"] == "polymer" for row in neighbors)
-            and decision["local_alignment_ca_count"] >= 4
+            and count >= minimum
             and 4 * decision["local_alignment_ca_count"] >= 3 * len(rows)
-            and rmsd is not None and math.isfinite(rmsd) and rmsd <= 1.5)
+            and ((rmsd is None and minimum == 3)
+                 or (rmsd is not None and math.isfinite(rmsd) and rmsd <= 1.5)))
 
 
 def readback_clearance(assessment, extra):

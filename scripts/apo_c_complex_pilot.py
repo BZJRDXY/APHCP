@@ -196,7 +196,7 @@ def injective_assignments(choices, compatible=None):
     yield from assign(0, (), set())
 
 
-def holo_view(block, structure, model, identity, *, allow_aligned_register=False):
+def holo_view(block, structure, model, identity, *, allow_aligned_register=False, target_ccd=None):
     units = assembly_instances(structure, str(identity['assembly']), model, include_water=True)
     bound = [str(x[0]) for x in identity['binding_instances']]
     if not bound or len(bound) != len(set(bound)):
@@ -210,7 +210,7 @@ def holo_view(block, structure, model, identity, *, allow_aligned_register=False
     for copy, label, operator, *_ in target_rows:
         if copy not in units or units[copy][1] != label or str(units[copy][0].name) != str(operator):
             raise ValueError(f'target member copy is absent or differs in model {model.num}: {copy}')
-    members, points, scope = fixed_target_scope(block, units, identity)
+    members, points, scope = fixed_target_scope(block, units, identity, target_ccd=target_ccd)
     keys = {key: chain_key(block, structure, units[key][1], units[key][2],
                             allow_aligned_register=allow_aligned_register) for key in bound}
     tree = cKDTree(points)

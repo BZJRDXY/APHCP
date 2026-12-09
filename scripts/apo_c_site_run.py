@@ -116,6 +116,8 @@ def initialize(root, samples, meta, sources, prefilter):
         frozen["component_route"] = mode
     if read_json(root / "run.json").get("route_complete_nearby_copies", False):
         frozen["route_complete_nearby_copies"] = True
+    if read_json(root / "run.json").get("review_three_anchor_neighbor", False):
+        frozen["review_three_anchor_neighbor"] = True
     if review_sha := read_json(root / 'run.json').get('holo_role_review_sha256'):
         frozen['holo_role_review_sha256'] = review_sha
     if read_json(root / 'run.json').get('review_peripheral_context'):

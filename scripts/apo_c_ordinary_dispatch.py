@@ -80,6 +80,8 @@ def register(args, root):
             role_config[flag] = str(value.resolve())
     if getattr(args, "gzip_assemblies", False):
         role_config["gzip_assemblies"] = True
+    if getattr(args, "review_three_anchor_neighbor", False):
+        role_config["review_three_anchor_neighbor"] = True
     registration.update(role_config)
     if getattr(args, "compress_screen_evidence", False):
         role_config["compress_screen_evidence"] = True
@@ -242,6 +244,7 @@ def main():
     parser.add_argument("--ordinary-assembly-cache", type=Path)
     parser.add_argument("--sifts-candidate-cache", type=Path)
     parser.add_argument("--gzip-assemblies", action="store_true")
+    parser.add_argument("--review-three-anchor-neighbor", action="store_true")
     parser.add_argument("--candidate-limit",type=int,default=256)
     parser.add_argument("--coordinate-revisions",type=int,required=True)
     parser.add_argument("--discovery-seconds",type=int,required=True)

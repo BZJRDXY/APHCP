@@ -130,10 +130,12 @@ class UseDecisions:
             if datetime.fromisoformat(rule["effective_utc"]) > now:
                 continue
             status = rule["status"]
-            if (rule["use"] != "EMPTY_SITE_APO" or not rule["reason"]
+            use = rule["use"]
+            if (use not in {"EMPTY_SITE_APO", "DIRECT_UNBOUND"} or not rule["reason"]
                     or status not in {"EXCLUDED", "HOLD_COMPLETE_INTERFACE", "HOLD_INDEPENDENT_REVIEW"}
                     or (status in {"EXCLUDED", "HOLD_INDEPENDENT_REVIEW"} and not rule.get("apo"))
-                    or (status == "HOLD_INDEPENDENT_REVIEW" and not rule.get("evidence"))):
+                    or (status == "HOLD_INDEPENDENT_REVIEW" and not rule.get("evidence"))
+                    or (use == "DIRECT_UNBOUND" and (status != "EXCLUDED" or not rule.get("evidence")))):
                 raise ValueError("invalid Apo use decision")
             self.rules.setdefault(rule["system_id"], []).append(rule)
 
@@ -157,10 +159,11 @@ class UseDecisions:
         receipt["records"] = [r for r in receipt["use_observations"] if r["empty_site_use"]["status"] == "ELIGIBLE"]
         return receipt
 
-    def decide(self, sid, identity, candidate=None):
+    def decide(self, sid, identity, candidate=None, *, use="EMPTY_SITE_APO"):
         matching = []
         for rule in self.rules.get(sid, ()):
-            if rule["holo"] == holo_key(identity) and ("apo" not in rule or rule["apo"] == candidate):
+            if (rule["use"] == use and rule["holo"] == holo_key(identity)
+                    and ("apo" not in rule or rule["apo"] == candidate)):
                 matching.append(rule)
         priority = {"EXCLUDED": 0, "HOLD_INDEPENDENT_REVIEW": 1, "HOLD_COMPLETE_INTERFACE": 2}
         match = min(matching, key=lambda rule: priority[rule["status"]], default=None)
@@ -269,7 +272,16 @@ class UseDecisions:
                           "MEASURED_OVERLAP" if audit.get("projected_ligand_clashes") else "MEASURED_NO_OVERLAP")
         if projection not in {"UNLOCATABLE", "MEASURED_OVERLAP", "MEASURED_NO_OVERLAP"}:
             raise ValueError("unknown Apo projection status")
-        return dict(record, target_projection=projection, empty_site_use=self.with_projection(decision, projection))
+        direct = self.decide(record["system_id"], record["holo_identity"], candidate, use="DIRECT_UNBOUND")
+        experiment = record.get("candidate_experiment", {})
+        if direct["status"] == "ELIGIBLE":
+            if experiment.get("status") == "CONFLICT":
+                direct = dict(direct, status="EXCLUDED", reason="DEPOSITED_EXPERIMENT_CONFLICT")
+            elif (experiment.get("status") != "EXPLICIT_UNBOUND" or not experiment.get("evidence")
+                  or experiment.get("preparation_conflicts_or_unresolved_additions")):
+                direct = dict(direct, status="NOT_ESTABLISHED", reason="NO_EXPLICIT_UNBOUND_EVIDENCE")
+        return dict(record, target_projection=projection, empty_site_use=self.with_projection(decision, projection),
+                    direct_unbound_use=direct)
 
     def receipt(self, raw):
         if len(raw["records"]) != len(raw["audits"]):
@@ -433,7 +445,7 @@ def live_index(root, *, require_independent=False):
 
 
 
-def current_index(root, decisions, *, require_independent=False):
+def current_index(root, decisions, *, require_independent=False, direct_unbound=False):
     """Rebuild at the explicitly supplied version. Normal use resolves live_index first."""
     sites = {sid: {"system_id": sid, "first": None, "qualified_pairs": 0, "qualified_copies": 0,
                    **({'holo_ligand_role': data['holo_ligand_role']} if 'holo_ligand_role' in data else {})}
@@ -454,18 +466,23 @@ def current_index(root, decisions, *, require_independent=False):
             if decision["status"] != "ELIGIBLE":
                 row.setdefault("withheld", []).append({
                     "pdb": raw["pdb"], "observation": record["apo_observation"], **decision})
-        if not receipt["records"]:
+        eligible = receipt["records"]
+        if direct_unbound:
+            eligible = [r for r in eligible if r["direct_unbound_use"]["status"] == "ELIGIBLE"]
+        if not eligible:
             continue
         row["qualified_pairs"] += 1
-        row["qualified_copies"] += len(receipt["records"])
+        row["qualified_copies"] += len(eligible)
         stamp = {"historical_verified_utc": raw["verified_utc"], "pdb": raw["pdb"],
-                 "receipt": str(path), "eligible_instances": [r["apo_observation"] for r in receipt["records"]]}
+                 "receipt": str(path), "eligible_instances": [r["apo_observation"] for r in eligible]}
         previous = row["first"]
         if previous is None or (stamp["historical_verified_utc"], stamp["pdb"]) < (
                 previous["historical_verified_utc"], previous["pdb"]):
             row["first"] = stamp
     index = {"use_evidence_version": decisions.version, "use_evidence_binding": decisions.binding,
              "sites": list(sites.values())}
+    if direct_unbound:
+        index["use"] = "DIRECT_UNBOUND"
     if require_independent:
         index["independent_qualification"] = {"required": True, "evidence_version": decisions.independent_version,
                                                "review_sha256": decisions.independent_evidence_sha256}
@@ -506,7 +523,7 @@ def _controlled_record(raw, observation, decisions, source):
     return record
 
 
-def controlled_locator(root, selection, decisions, *, require_independent=False):
+def controlled_locator(root, selection, decisions, *, require_independent=False, direct_unbound=False):
     """Revalidate the retained MFD selection before opening any derived input."""
     root, decisions = current_consumer(root, decisions)
     parts = selection["system_id"].split(":")
@@ -521,6 +538,8 @@ def controlled_locator(root, selection, decisions, *, require_independent=False)
     record = _controlled_record(json.loads(content), selection["copy"], decisions, path)
     if record["system_id"] != selection["system_id"] or record["candidate"] != pdb:
         raise ValueError("retained MFD receipt belongs to another observation")
+    if direct_unbound and record["direct_unbound_use"]["status"] != "ELIGIBLE":
+        raise ValueError("DIRECT_UNBOUND: " + record["direct_unbound_use"]["reason"])
     return require_independent_approval(record, decisions, content) if require_independent else record
 
 

@@ -51,7 +51,7 @@ def evidence(name):
     return rows, expected
 
 
-def route(case, db, roles, scopes, observed=None, *, scope_evidence=None):
+def route(case, db, roles, scopes, observed=None, *, scope_evidence=None, target_ccd=None):
     sid, identity = case['id'], case['identity']
     require(re.fullmatch(r'holo:[A-Za-z0-9]{4}:[A-Za-z0-9]+',sid) and sid.split(':')[1] == case['pdb'], 'invalid System ID')
     row = db.execute("SELECT pdb_id,status,output_uri,error_message FROM run_item WHERE object_id=? "
@@ -105,7 +105,8 @@ def route(case, db, roles, scopes, observed=None, *, scope_evidence=None):
             if [gemmi.cif.as_string(x) for x in block.find_values('_exptl.method')] != ['X-RAY DIFFRACTION']:
                 reasons.append('experiment_method')
             if not reasons:
-                view = holo_view(block,structure,structure[0],identity,allow_aligned_register=True)
+                view = holo_view(block,structure,structure[0],identity,allow_aligned_register=True,
+                                 target_ccd=target_ccd)
                 flags = view[6] if row[1] == 'OBSERVED' else [
                     reason for reason in view[6] if reason != 'HOLO_TARGET_OR_SITE_ALTERNATIVES']
                 reasons.extend(flags)
@@ -115,6 +116,8 @@ def route(case, db, roles, scopes, observed=None, *, scope_evidence=None):
                     scope_evidence.update(source_sha256=src['sha256'], issues=view[7]['issues'],
                                           terminal_chemistry=view[7].get('terminal_chemistry', []),
                                           required_receptor_copies=[item[0] for item in identity['binding_instances']])
+                if scope_evidence is not None and "component_dictionary" in view[7]:
+                    scope_evidence["component_dictionary"] = view[7]["component_dictionary"]
         except (ValueError, OSError, RuntimeError) as error:
             return 'deferred', ['technical_fixed_holo_evidence_unreadable',str(error)], record.get('role')
     return ('deferred' if reasons else branch), reasons, record.get('role')
@@ -131,6 +134,7 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
                                   complete_aligned_register=True, complete_construct_footprint=True,
                                   complete_allow_exact_local_fit=True,
                                   complete_defer_sparse_homomer=True,
+                                  **({"target_ccd": opts["target_ccd"]} if opts.get("target_ccd") else {}),
                                   **opts.get("complete_scale_settings", {}),
                                   complete_local_alignment='isolated_anchor_stable_projection_v5_local_shell'))
     fixed(root / 'use_decisions.json', read_json(Path(opts['policy'])))
@@ -246,7 +250,8 @@ def batch(root, freeze, name):
         opts['share_complete_pool'] = True
     for env, key in (('APO_PIPELINED_COMPLEX', 'pipelined_complex'),
                      ('APO_YIELD_DOWNLOAD_RETRY', 'yield_download_retry'),
-                     ('APO_COMPRESS_SCREEN_EVIDENCE', 'compress_screen_evidence')):
+                     ('APO_COMPRESS_SCREEN_EVIDENCE', 'compress_screen_evidence'),
+                     ('APO_REVIEW_THREE_ANCHOR_NEIGHBOR', 'review_three_anchor_neighbor')):
         value=os.getenv(env, '0')
         require(value in ('0','1'), f'{env} must be 0 or 1')
         if value == '1':
@@ -255,6 +260,14 @@ def batch(root, freeze, name):
     require(gzip in ("0", "1"), "APO_GZIP_ASSEMBLIES must be 0 or 1")
     if gzip == "1":
         opts["gzip_assemblies"] = True
+    ccd, ccd_sha = os.getenv("APO_TARGET_CCD"), os.getenv("APO_TARGET_CCD_SHA256")
+    if ccd or ccd_sha:
+        from apo_c_target_scope import load_target_ccd
+        require(bool(ccd and re.fullmatch("[a-f0-9]{64}", ccd_sha or "")),
+                "target CCD requires a fixed SHA-256")
+        path = str(Path(ccd).resolve(strict=True))
+        load_target_ccd(path, ccd_sha)
+        opts["target_ccd"] = {"path": path, "sha256": ccd_sha}
     scale = os.getenv("APO_SCALE_CONTRACT", "0")
     require(scale in ("0", "1"), "APO_SCALE_CONTRACT must be 0 or 1")
     archive, archive_sha = os.getenv("APO_ARCHIVED_CHAIN_INDEX"), os.getenv("APO_ARCHIVED_CHAIN_INDEX_SHA256")
@@ -282,13 +295,15 @@ def batch(root, freeze, name):
     policy = read_json(Path(opts['policy']))
     fixed(root / 'use_decisions.json', policy)
     binding = {'version':policy['version'],'sha256':sha(root / 'use_decisions.json')}
-    fixed(root / 'run.json', dict(catalog=str(catalog), use_decisions=binding))
+    fixed(root / 'run.json', dict(catalog=str(catalog), use_decisions=binding,
+                               **({"target_ccd": opts["target_ccd"]} if opts.get("target_ccd") else {})))
     fixed(root / 'samples.json', cases)
     routes = {}
     with closing(open_catalog(catalog)) as db:
         for case in cases:
             scope = {}
-            branch, reasons, role = route(case, db, roles, scopes, observed, scope_evidence=scope)
+            branch, reasons, role = route(case, db, roles, scopes, observed, scope_evidence=scope,
+                                         target_ccd=opts.get("target_ccd"))
             routes[case['id']] = dict(branch=branch, reasons=reasons, holo_ligand_role=role)
             if scope:
                 routes[case['id']]['target_scope_evidence'] = scope
@@ -326,7 +341,8 @@ def batch(root, freeze, name):
                    *(['--ordinary-assembly-cache', opts['ordinary_assembly_cache'],
                       '--sifts-candidate-cache', opts['sifts_candidate_cache']]
                      if opts.get('ordinary_assembly_cache') else []),
-                   *(['--gzip-assemblies'] if opts.get('gzip_assemblies') else []))
+                   *(['--gzip-assemblies'] if opts.get('gzip_assemblies') else []),
+                   *(['--review-three-anchor-neighbor'] if opts.get('review_three_anchor_neighbor') else []))
             invoke(opts['review_python'],'apo_batch_release.py','review',child,opts['scorer'],opts['scorer_sha'],child/'independent.json')
             if not (root / 'current_consumption.json').exists():
                 publish_ordinary_availability(root, child / 'independent.json')

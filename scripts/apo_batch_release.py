@@ -438,7 +438,7 @@ def publish_ordinary_availability(run, feedback):
     durable_json(run / "ordinary_available.json", {"files": bound})
 
 
-def consume_available(run, selection=None):
+def consume_available(run, selection=None, *, direct_unbound=False):
     """Prefer the current complete release, otherwise open only the qualified ordinary lane."""
     final = run / "current_consumption.json"
     availability = run / "ordinary_available.json"
@@ -447,8 +447,8 @@ def consume_available(run, selection=None):
         view, policy = current_consumer(root)
         require(bool(policy.independent_version), "no independent release is registered")
         if selection is not None:
-            return controlled_locator(root, selection, policy, require_independent=True)
-        return current_index(view, policy, require_independent=True)
+            return controlled_locator(root, selection, policy, require_independent=True, direct_unbound=direct_unbound)
+        return current_index(view, policy, require_independent=True, direct_unbound=direct_unbound)
 
     if os.path.lexists(final):
         return {"state": "SEALED", "result": consume(run)}
@@ -609,8 +609,10 @@ def main():
     av = commands.add_parser("consume-available")
     av.add_argument("run", type=Path)
     av.add_argument("--locator", type=Path)
+    av.add_argument("--direct-unbound", action="store_true")
     x = commands.add_parser("consume")
     x.add_argument("run", type=Path)
+    x.add_argument("--direct-unbound", action="store_true")
     locators = x.add_mutually_exclusive_group()
     locators.add_argument("--locator", type=Path)
     locators.add_argument("--conformation-locator", type=Path)
@@ -659,19 +661,21 @@ def main():
     elif a.mode == "release":
         result = release(run, a.review, a.review_sha256, a.previous_pointer)
     elif a.mode == "consume-available":
-        result = consume_available(run, read_json(a.locator) if a.locator else None)
+        result = consume_available(run, read_json(a.locator) if a.locator else None, direct_unbound=a.direct_unbound)
     else:
         view, policy = current_consumer(run)
         require(
             bool(policy.independent_version), "no independent release is registered"
         )
         if a.conformation_locator:
+            require(not a.direct_unbound, "a conformation locator cannot establish direct unbound evidence")
             result = consume_conformation(view, read_json(a.conformation_locator))
         else:
             result = (
-                controlled_locator(run, read_json(a.locator), policy, require_independent=True)
+                controlled_locator(run, read_json(a.locator), policy, require_independent=True,
+                                   direct_unbound=a.direct_unbound)
                 if a.locator
-                else current_index(view, policy, require_independent=True)
+                else current_index(view, policy, require_independent=True, direct_unbound=a.direct_unbound)
             )
     print(json.dumps(result, sort_keys=True))
 

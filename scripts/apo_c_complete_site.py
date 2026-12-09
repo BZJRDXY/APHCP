@@ -20,7 +20,7 @@ from apo_c_complex_pilot import (
 from apo_c_discovery_routes import exact_deposited_sequence_query, site_mapping_segments
 from apo_c_holo_reference import check_reference_file, resolve_holo_reference
 from apo_c_local_alignment import AUDIT, TRIAL, fit, max_shift, trial_ensemble
-from apo_c_pair import align_coordinates, ca, sequence_map, write_assembly
+from apo_c_pair import align_coordinates, ca, deposited_native_end_scope, sequence_map, write_assembly
 from apo_c_pilot import RcsbPageError, now, read_json, rcsb, sha, uniprot_mappings
 from apo_c_science import compare_construct, compare_deposited_site_variant, complete_altlocs, component_key, end_segments_only
 from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
@@ -75,7 +75,8 @@ def holo_case(root, sid, *, allow_aligned_register=False):
     block, structure, _ = open_original(case["source_uri"], hi["pdb_id"], hi["revision"], hi["source_sha256"])
     if hi["model_scope"] != [structure[0].num]:
         raise ValueError("Holo first model differs from the complete-system identity")
-    view = holo_view(block, structure, structure[0], hi, allow_aligned_register=allow_aligned_register)
+    view = holo_view(block, structure, structure[0], hi, allow_aligned_register=allow_aligned_register,
+                     target_ccd=read_json(root/"run.json").get("target_ccd"))
     return case, block, structure, view
 
 
@@ -591,6 +592,7 @@ def construct_evidence(hb, cb, hs, cs, hi, ci, measured, blockers=None, *, local
             left.add(change["holo_label_seq"])
             right.add(change["candidate_label_seq"])
         terminal_proof=[]
+        terminal_registers = {}
         homologous={i:j for i,j in mapping.items() if hseq[i-1]==cseq[j-1]}
         for label,index,op,positions,copies,selected,monomers,common in (
                 ("holo",hres,ho,left,hi,h,hseq,homologous),
@@ -614,6 +616,23 @@ def construct_evidence(hb, cb, hs, cs, hi, ci, measured, blockers=None, *, local
                     envelope=unobserved_terminal_context(n,index,op,common,alignment[f"unaligned_{label}_positions"],
                                     monomers,footprints[label],partner_tree)
                     finding=dict(side=label,position=n,holo_copy=h,candidate_copy=c,terminal_envelope=envelope)
+                    if label not in terminal_registers:
+                        field = "holo_author_chain" if label == "holo" else "candidate_author_chain"
+                        author = {r.get(field) for r in site}
+                        block = hb if label == "holo" else cb
+                        terminal_registers[label] = (deposited_native_end_scope(
+                            block, reg.get("accession"), next(iter(author)), len(monomers))
+                            if len(author) == 1 and None not in author and reg.get("accession") else None)
+                    native = terminal_registers[label]
+                    visible = sorted(index)
+                    if native and visible and (n < visible[0] or n > visible[-1]):
+                        left_native, right_native = native["native"]
+                        finding["deposited_terminal_identity"] = {
+                            "kind": ("EXPRESSION_TAG" if n in native["expression_tags"] else "NATIVE_TERMINUS"),
+                            "reference_position": (native["reference"][0] + n - left_native
+                                                   if left_native <= n <= right_native else None),
+                            "observed_label_range": [visible[0], visible[-1]],
+                        }
                     if envelope and envelope["status"]=="TERMINAL_ENVELOPE_SEPARATE_FROM_SITE_AND_ASSEMBLY_PARTNERS":
                         terminal_proof.append(finding)
                         if (local_target is not None and local_targets[label].query(
@@ -938,7 +957,8 @@ def check_construct_compatibility(result, measured, hb, cb, hs, cs, hi, ci, holo
     return result | {"construct_evidence": support}
 
 
-def local_construct_footprint(result, tested, measured, hb, cb, hs, cs, view, copies, assembly):
+def local_construct_footprint(result, tested, measured, hb, cb, hs, cs, view, copies, assembly,
+                              *, retain_deposited_terminal=False):
     if (result["status"] != EMPTY or tested["status"] != "COMPLETE_SITE_CONSTRUCT_COMPATIBILITY_UNRESOLVED"
             or any(row["reason"] != "CONSTRUCT_UNOBSERVED_DIFFERENCE_SCOPE_UNRESOLVED"
                    for row in tested["blocking_evidence"])):
@@ -955,7 +975,14 @@ def local_construct_footprint(result, tested, measured, hb, cb, hs, cs, view, co
     evidence = construct_evidence(hb,cb,hs,cs,view[0],copies,context,local_target=local_target)
     if evidence is None or not any("limited_interface_context" in finding for chain in evidence
                                    for finding in chain.get("unobserved_terminal_envelope",())):
-        return None
+        terminal = tested["blocking_evidence"]
+        if (not retain_deposited_terminal or not terminal
+                or not all(x.get("deposited_terminal_identity") for x in terminal)):
+            return None
+        # Unobserved termini may still affect the pocket or its assembly. Keep
+        # the measured footprint and the blocker with no full-use credential.
+        evidence = [{"deposited_unobserved_terminal": terminal,
+                     "complete_construct_compatibility": "UNRESOLVED"}]
     return {k:result[k] for k in ("site_rows","projections","target_state_decisions",
         "target_reference_xyz_A","target_placement_xyz_A","max_target_shift_from_reference_A")} | {
         "status":"LOCAL_OBSERVED_FOOTPRINT_NO_COMPETING_OCCUPANCY",
@@ -1022,9 +1049,16 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
     observed_evidence_mode = run_config.get("complete_observed_target_evidence", False)
     if type(observed_evidence_mode) is not bool:
         raise ValueError("complete_observed_target_evidence must be a Boolean")
-    observed = observed_target_view(hb, ident, view) if observed_evidence_mode and method == "X-RAY DIFFRACTION" else None
+    terminal_oxygen_mode = run_config.get("complete_observed_terminal_oxygen", False)
+    if type(terminal_oxygen_mode) is not bool or (terminal_oxygen_mode and not observed_evidence_mode):
+        raise ValueError("terminal oxygen observations require the observed-target evidence route")
+    observed = (observed_target_view(hb, ident, view, terminal_oxygen=terminal_oxygen_mode)
+                if observed_evidence_mode and method == "X-RAY DIFFRACTION" else None)
     partial_results, local_construct_results = [], []
     local_construct = run_config.get("complete_construct_footprint", False)
+    terminal_footprint = run_config.get("complete_retain_deposited_terminal_footprint", False)
+    if type(terminal_footprint) is not bool or (terminal_footprint and not local_construct):
+        raise ValueError("deposited terminal observations require the construct footprint route")
     allow_exact_local_fit = run_config.get("complete_allow_exact_local_fit", False)
     if type(allow_exact_local_fit) is not bool:
         raise ValueError("complete_allow_exact_local_fit must be a Boolean")
@@ -1062,7 +1096,8 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
                                     **scope_options, **alignment_options)
             tested=check_construct_compatibility(placed,measured,hb,cb,hs,cs,view[0],copies,ident["assembly"],assembly)
             if scope_options and (limited := local_construct_footprint(placed,tested,
-                    measured | {"holo_assembly":ident["assembly"]},hb,cb,hs,cs,view,copies,assembly)):
+                    measured | {"holo_assembly":ident["assembly"]},hb,cb,hs,cs,view,copies,assembly,
+                    retain_deposited_terminal=terminal_footprint)):
                 local_construct_results.append({"assembly":assembly,"model":cs[0].num,
                                                "assignment":measured["assignment"],"measurement":limited})
             if observed is not None:
@@ -1122,7 +1157,7 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
                  **({"construct_footprint_evidence": {
                         "scope":{"definition":LOCAL_CONSTRUCT_SCOPE, "target_members":view[2],
                                  "required_receptor_footprint":sorted(view[5]),
-                                 "unresolved":"functional or structural comparability of the contacted assembly interface"},
+                                 "unresolved":"unobserved termini or comparability of the contacted assembly interface"},
                         "observations":local_construct_results}}
                     if local_construct_results else {}))
 
