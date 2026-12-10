@@ -111,6 +111,28 @@ def organism_id(block, entity):
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def composite_deposited_source_register(block, entity, length):
+    """Require complete per-residue source spans for a chimeric construct."""
+    register = {}
+    for name, column in (("_entity_src_gen.", "pdbx_gene_src_ncbi_taxonomy_id"),
+                         ("_entity_src_nat.", "pdbx_ncbi_taxonomy_id")):
+        rows = block.find(name, ["entity_id", column, "pdbx_beg_seq_num", "pdbx_end_seq_num"])
+        for e, taxon, begin, end in rows:
+            if e != str(entity):
+                continue
+            if not all(v.isascii() and v.isdecimal() for v in (taxon, begin, end)):
+                return None
+            first, last = int(begin), int(end)
+            if int(taxon) <= 0 or not 1 <= first <= last <= length:
+                return None
+            for pos in range(first, last + 1):
+                if register.setdefault(pos, taxon) != taxon:
+                    return None
+    if len(register) != length or len(set(register.values())) < 2:
+        return None
+    return hashlib.sha256(" ".join(register[n] for n in range(1, length + 1)).encode()).hexdigest()
+
+
 def fixed_deposited_chain_site(block, label, entity, author, positions, *, require_reference=True):
     """Anchor an observed pocket to one deposited UniProt span on the actual chain."""
     entities = {ent for lab, ent in block.find('_struct_asym.', ['id', 'entity_id']) if lab == label}
@@ -122,11 +144,15 @@ def fixed_deposited_chain_site(block, label, entity, author, positions, *, requi
     if not require_reference:
         monomers, taxon = polymer_sequence(block, entity), organism_id(block, entity)
         wanted = sorted(positions)
-        if not taxon or not monomers or not wanted or not all(1 <= n <= len(monomers) for n in wanted):
+        if not monomers or not wanted or not all(1 <= n <= len(monomers) for n in wanted):
+            return None
+        composite = composite_deposited_source_register(block, entity, len(monomers)) if taxon is None else None
+        if taxon is None and composite is None:
             return None
         return dict(label=label,entity=entity,author=author,accession=None,taxon=taxon,
                     site_positions=[[n,None] for n in wanted],construct_length=len(monomers),
-                    monomer_sha256=hashlib.sha256(" ".join(monomers).encode()).hexdigest())
+                    monomer_sha256=hashlib.sha256(" ".join(monomers).encode()).hexdigest(),
+                    **({"composite_source_register_sha256": composite} if composite else {}))
     refs = block.get_mmcif_category('_struct_ref.')
     fields = ('id', 'entity_id', 'db_name', 'pdbx_db_accession')
     ref_rows = [(r, a) for r, e, db, a in zip(*(refs.get(k, ()) for k in fields))
@@ -199,6 +225,10 @@ def exact_deposited_pair(holo_site, block, entity, observation, *, allow_other_a
     elif not allow_other_accession:
         return None
     proof = {'basis': EXACT_SITE_PROOF, 'holo': holo_site, 'candidate': candidate}
+    hregister = holo_site.get("composite_source_register_sha256")
+    aregister = candidate.get("composite_source_register_sha256")
+    if hregister or aregister:
+        return proof if hregister == aregister else None
     if candidate['taxon'] != holo_site['taxon']:
         if run is None:
             return None
@@ -458,7 +488,17 @@ def freeze_exact_site_sequence(run,case):
         return None,{"status":"HOLO_EXPERIMENT_OUTSIDE_SCOPE"}
     anchored = fixed_holo_chain_site(holo,prepared,require_reference=False)
     sequence = "".join(prepared[2])
-    if anchored is None or not sequence or not set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY"):
+    amino_acids = set("ACDEFGHIKLMNPQRSTVWY")
+    if anchored and sequence and not set(sequence) <= amino_acids:
+        from apo_c_standard_discovery import canonical_sequences
+
+        canonical = canonical_sequences(block).get(anchored["entity"], "")
+        # The deposited canonical sequence proposes candidates only. Both
+        # original complete monomer lists are still compared in readback.
+        if (len(canonical) == len(sequence) and set(canonical) <= amino_acids
+                and all(n == "X" or n == c for n, c in zip(sequence, canonical))):
+            sequence = canonical
+    if anchored is None or not sequence or not set(sequence) <= amino_acids:
         return None,{"status":"EXACT_SEQUENCE_TARGET_IDENTITY_UNRESOLVED"}
     result=exact_deposited_sequence_query(run,sequence)
     entities=defaultdict(list)

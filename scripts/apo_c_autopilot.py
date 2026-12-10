@@ -573,6 +573,10 @@ def materialize_candidate(evidence, pdb, directory, limit, *, include_routed=Fal
     assets = []
     if selected:
         source = evidence['candidate_source']
+        if not Path(source['path']).is_file():
+            from apo_c_holo_reference import HoloReferenceFileError
+
+            raise HoloReferenceFileError(source['path'], source['sha256'], 'APO_REFERENCE_MISSING')
         candidate = gemmi.read_structure(source['path'])
         for assembly in selected:
             if assembly_cache is not None:

@@ -236,6 +236,38 @@ class DeliveryGeometryRejected(ValueError):
     """The independent readback rejected a structurally proposed pair."""
 
 
+def unresolved_residue_scope(error):
+    import re
+    import traceback
+
+    if not re.fullmatch(r"multiple residues at label_seq [0-9]+", str(error)):
+        return False
+    frames = {(Path(frame.filename).name, frame.name)
+              for frame in traceback.extract_tb(error.__traceback__)}
+    return {("apo_c_triplet_regression.py", "residue_index"),
+            ("apo_c_complete_site.py", "single_receptor_conformer_clearance")} <= frames
+
+
+def missing_candidate_original(decision_path, error):
+    from apo_c_screen_evidence import read_screen_evidence
+
+    observed = read_json(decision_path)
+    original = observed.get("candidate_source")
+    if original is None:
+        original = read_screen_evidence(decision_path.parent, observed).get("candidate_source")
+    if not original or not original.get("path") or not original.get("sha256"):
+        return None
+    path = original["path"]
+    # The failure must name that exact pinned path. A missing artifact, a
+    # malformed receipt or a permissions failure needs its own diagnosis.
+    if getattr(error, "filename", None) != path and path not in str(error):
+        return None
+    if Path(path).exists():
+        return None
+    return dict(status="RETRYABLE_TECHNICAL", reason="APO_REFERENCE_MISSING",
+                path=path, expected_sha256=original["sha256"])
+
+
 def publish_pair(root, sid, pdb, deliver_pair):
     from apo_c_use_decisions import UsePolicyError, resolve_publication
     from apo_c_holo_reference import HoloReferenceFileError
@@ -269,9 +301,23 @@ def publish_pair(root, sid, pdb, deliver_pair):
         durable_json(technical, dict(details, system_id=sid, pdb=pdb, screen_sha256=fingerprint,
                                     updated_utc=now(), attempts=previous.get('attempts', 0) + 1))
         return None
-    except DeliveryGeometryRejected as error:
+    except (FileNotFoundError, RuntimeError) as error:
+        details = missing_candidate_original(folder / "screen" / pdb / "screen.json", error)
+        if details is None:
+            raise
+        previous = read_json(technical) if technical.is_file() else {}
+        durable_json(technical, dict(details, system_id=sid, pdb=pdb, screen_sha256=fingerprint,
+                                     updated_utc=now(), attempts=previous.get("attempts", 0) + 1))
+        return None
+    except (DeliveryGeometryRejected, ValueError) as error:
+        if isinstance(error, DeliveryGeometryRejected):
+            reason = str(error)
+        elif unresolved_residue_scope(error):
+            reason = "PHYSICAL_READBACK_SCOPE_UNRESOLVED: " + str(error)
+        else:
+            raise
         durable_json(rejected, dict(system_id=sid, pdb=pdb, screen_sha256=fingerprint,
-                                   reason=str(error), rejected_utc=now()))
+                                    reason=reason, rejected_utc=now()))
         technical.unlink(missing_ok=True)
         return None
     technical.unlink(missing_ok=True)
@@ -303,6 +349,13 @@ def start_worker(controller_pid, metadata_root):
         atexit.register(scope.close)
 
 
+def run_measurement(measure, job):
+    from apo_c_worker_budget import cpu_lease
+
+    with cpu_lease():
+        return measure(job)
+
+
 def readback_one(root, sid, pdb, *, complete=False):
     # This worker may outlive an abruptly killed controller. The next process
     # must serialize writes to the same site's shared Holo assembly.
@@ -310,7 +363,9 @@ def readback_one(root, sid, pdb, *, complete=False):
         from apo_c_complete_site import online_complete_receipt as deliver_pair
     else:
         from verify_apo_c_coordinate_screen import _native_receipt as deliver_pair
-    with writer_lock(root / 'by_site' / sid.replace(':', '_') / 'deliveries' / '.publish.lock'):
+    from apo_c_worker_budget import cpu_lease
+
+    with writer_lock(root / 'by_site' / sid.replace(':', '_') / 'deliveries' / '.publish.lock'), cpu_lease():
         receipt = publish_pair(root, sid, pdb, deliver_pair)
     return receipt['verified_utc'] if receipt is not None else None
 
@@ -318,13 +373,18 @@ def readback_one(root, sid, pdb, *, complete=False):
 def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_runs=None, cache_before=None,
                     *, catalog=None, pause=None, priority=True, started_utc=None, rounds=False, async_delivery=False,
                     release_retry_slot=False, deferred_sites=None, complete=False, network_revision_limit=None,
-                    shared_fetch_root=None, require_independent_first=False, log_worker_metadata=False):
+                    shared_fetch_root=None, require_independent_first=False, log_worker_metadata=False,
+                    delivery_workers=1):
     from apo_c_use_decisions import UsePolicyError, resolve_publication, verified_view
 
+    if not 1 <= delivery_workers <= 8 or (delivery_workers != 1 and not async_delivery):
+        raise ValueError("invalid bounded readback worker configuration")
     if complete:
         from apo_c_complete_site import complete_screen_job as screen, online_complete_receipt as deliver_pair
     else:
         screen, deliver_pair = validate_online_bundle()
+    from apo_c_worker_budget import cpu_lease
+
     resolve_publication(root)
     clock, start = time.monotonic(), now()
     start_epoch = datetime.fromisoformat(started_utc or start).timestamp()
@@ -461,7 +521,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
     with (ProcessPoolExecutor(workers, **worker_options) as measurements,
           ThreadPoolExecutor(fetch_workers) as networking,
           ThreadPoolExecutor(min(4, workers)) as cached_files,
-          ProcessPoolExecutor(1, **worker_options) as exports):
+          ProcessPoolExecutor(delivery_workers, **worker_options) as exports):
         pending = {}
         cold = {}
         active = defaultdict(int)
@@ -504,8 +564,10 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
             return None
 
         readbacks = []
-        metrics = dict(dispatches=[], extra_wait_max_s=0., export_queue_peak=0, export_wait_max_s=0.,
-                       released_retries=0)
+        delivering_sites = set()
+        metrics = dict(delivery_workers=delivery_workers if async_delivery else 0, dispatches=[], extra_wait_max_s=0., export_queue_peak=0, export_wait_max_s=0.,
+                       released_retries=0, queue_samples=[])
+        next_sample = 0.0
         depths = defaultdict(int)
         counted = network_started.copy()
         for pdb in counted:
@@ -522,10 +584,20 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 active[sid] -= 1
 
         while pending or cache_pending or ready or cold or readbacks:
-            # Accepted screen work drains through the one writer even on a cooperative pause.
-            if readbacks and not running['delivery']:
-                index = min(range(len(readbacks)), key=lambda i: (readbacks[i][0] in first, i))
+            current = time.monotonic()
+            if current >= next_sample:
+                metrics["queue_samples"].append(dict(seconds=round(current-clock, 3),
+                    ready=len(ready), pending_local=len(cache_pending), pending_cold=len(cold),
+                    pending_readbacks=len(readbacks), active=dict(running)))
+                next_sample = current + 5
+            # Drain accepted work even on pause, while keeping one writer per site.
+            while running['delivery'] < delivery_workers:
+                eligible = (i for i, item in enumerate(readbacks) if item[0] not in delivering_sites)
+                index = min(eligible, key=lambda i: (readbacks[i][0] in first, i), default=None)
+                if index is None:
+                    break
                 sid, pdb, origin, since = readbacks.pop(index)
+                delivering_sites.add(sid)
                 metrics['export_wait_max_s'] = max(metrics['export_wait_max_s'], time.monotonic()-since)
                 submit(exports, readback_one, 'delivery', pdb, root, sid, pdb, source_kind=(sid,origin),
                        **({"complete": True} if complete else {}))
@@ -533,7 +605,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 while ready and running['screen'] < workers and (not async_delivery or
                         len(readbacks) + running['screen'] + running['delivery'] < export_bound):
                     job, source_kind = ready.popleft()
-                    submit(measurements, screen, 'screen', job[2], job, source_kind=source_kind)
+                    submit(measurements, run_measurement, 'screen', job[2], screen, job, source_kind=source_kind)
                 while cache_pending and running['cache'] < min(4, workers):
                     pdb = cache_pending.popleft()
                     refs = tuple(sealed.get(pdb, ())) + tuple(historical.get(pdb, ()))
@@ -576,6 +648,8 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                 continue
             wake = min((t for t in deadlines.values() if t > time.time()), default=None)
             timeout = max(0.,wake - time.time()) if wake is not None else None
+            sample_delay = max(0.01, next_sample-time.monotonic())
+            timeout = sample_delay if timeout is None else min(timeout, sample_delay)
             done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
                 kind, pdb, source_kind = pending.pop(future)
@@ -592,6 +666,7 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                                                        stage=kind, error=str(error), observed_utc=now()))
                 if kind == 'delivery':
                     sid, origin = source_kind
+                    delivering_sites.remove(sid)
                     if value is not None:
                         remember(sid, pdb, value)
                     finish_site(sid, origin)
@@ -602,7 +677,8 @@ def screen_as_ready(root, jobs, workers, fetch_workers, limit, deadline, cache_r
                         metrics['export_queue_peak'] = max(metrics['export_queue_peak'],len(readbacks)+running['delivery'])
                         continue
                     if status == 'PASS':
-                        pair = publish_pair(root, sid, candidate, deliver_pair)
+                        with cpu_lease():
+                            pair = publish_pair(root, sid, candidate, deliver_pair)
                         if pair is not None:
                             remember(sid, candidate, pair['verified_utc'])
                     finish_site(sid, source_kind)

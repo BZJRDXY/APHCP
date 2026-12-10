@@ -70,6 +70,8 @@ def register(args, root):
         fetch_deadline=args.fetch_seconds, candidate_limit=args.candidate_limit,
         coordinate_revisions=args.coordinate_revisions, discovery_s=args.discovery_seconds,
         dispatch_s=args.dispatch_seconds)
+    if getattr(args, "readback_workers", 0):
+        registration["readback_workers"] = args.readback_workers
     if getattr(args, "release_retry_slot", False):
         registration["release_retry_slot"] = True
     review_path=getattr(args,'role_review',None)
@@ -246,6 +248,7 @@ def main():
     parser.add_argument("--gzip-assemblies", action="store_true")
     parser.add_argument("--review-three-anchor-neighbor", action="store_true")
     parser.add_argument("--candidate-limit",type=int,default=256)
+    parser.add_argument("--readback-workers", type=int, default=0)
     parser.add_argument("--coordinate-revisions",type=int,required=True)
     parser.add_argument("--discovery-seconds",type=int,required=True)
     parser.add_argument("--dispatch-seconds",type=int,required=True)
@@ -254,7 +257,7 @@ def main():
         parser.error("batch must be smoke, natural_01..10, or part_NNNNNN")
     if (not 1<=args.workers<=32 or not 1<=args.fetch_workers<=4 or not 1<=args.attempts<=2
             or not 0<args.fetch_seconds<=90 or args.coordinate_revisions<0 or args.candidate_limit<1
-            or not 0<args.discovery_seconds<args.dispatch_seconds):
+            or not 0<args.discovery_seconds<args.dispatch_seconds or not 0 <= args.readback_workers <= 8):
         parser.error("invalid ordinary dispatch resource envelope")
     root=args.run.resolve()
     with writer_lock(root/".dispatch.lock"):
@@ -281,6 +284,8 @@ def main():
                     cache_runs=Path(cfg["cache_runs"]),cache_before=cfg["cache_before"],
                     shared_fetch_root=Path(cfg["shared_fetch_root"]),network_revision_limit=cfg["coordinate_revisions"],
                     require_use_policy=True,log_worker_metadata=True,
+                    async_delivery=bool(cfg.get("readback_workers")),
+                    delivery_workers=cfg.get("readback_workers", 1),
                     release_retry_slot=cfg.get("release_retry_slot", False),
                     resume=(root/"online_policy.json").is_file())
         finally:

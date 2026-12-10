@@ -1,6 +1,7 @@
 """Run a bounded window of partitions from a frozen Apo roster."""
 import argparse
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from apo_batch_release import continuation_plan
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_run import writer_lock
 from apo_c_use_decisions import current_consumer
+from apo_c_worker_budget import binding, metadata_binding
 from holo_archive_runtime import durable_json
 
 
@@ -23,18 +25,19 @@ def invoke(launcher, operation, part, log, **kwargs):
     )
 
 
-def run_window(launcher, run, part, log, freeze):
+def run_window(launcher, run, part, log, freeze, *, queue_lock=None):
     pointer = run / "current_consumption.json"
     began = monotonic()
-    invoke(launcher, "check", part, log, stdout=log)
+    inherited = {"pass_fds": (queue_lock,)} if queue_lock is not None and os.name == "posix" else {}
+    invoke(launcher, "check", part, log, stdout=log, **inherited)
     if not pointer.is_file():
-        invoke(launcher, "run", part, log, stdout=log)
+        invoke(launcher, "run", part, log, stdout=log, **inherited)
     registered = read_json(run / "dispatch_registration.json")
     if (registered["freeze_sha256"] != sha(freeze)
             or registered["policy_source_sha256"] != sha(Path(os.environ["APO_POLICY"]))):
         raise ValueError("completed partition belongs to another freeze or source policy")
     pointer_sha = sha(pointer)
-    index = json.loads(invoke(launcher, "consume", part, log, stdout=subprocess.PIPE).stdout)
+    index = json.loads(invoke(launcher, "consume", part, log, stdout=subprocess.PIPE, **inherited).stdout)
     target, _ = current_consumer(run)
     ledger = read_json(target / "site_outcomes.json")
     if pointer_sha != sha(pointer) or index != read_json(target / "qualified_index.json"):
@@ -86,13 +89,17 @@ def free_space(path):
     return shutil.disk_usage(resolved).free
 
 
-def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0):
+def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0, *, active_windows=1):
+    if not 1 <= active_windows <= 4:
+        raise ValueError("use one to four active windows")
+    if active_windows > 1 and (binding() is None or metadata_binding() is None):
+        raise ValueError("parallel windows require shared CPU and metadata budgets")
     manifest = read_json(freeze)
     parts = sorted(manifest["files"])
     if not parts or any(not re.fullmatch(r"part_[0-9]{6}\.json", p) for p in parts):
         raise ValueError("queue requires a numbered batch freeze")
     state = runs / "queue"
-    with writer_lock(state / ".writer.lock"):
+    with writer_lock(state / ".writer.lock") as lease:
         registration = state / "registration.json"
         env_names = ("APO_POLICY", "APO_POOL", "APO_CACHE", "APO_CACHE_BEFORE",
                      "APO_CANDIDATE_LIMIT", "APO_COLD_LIMIT", "APO_DISPATCH_SECONDS",
@@ -100,9 +107,15 @@ def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0):
                      "APO_SHARE_COMPLETE_POOL", "APO_HOLO_ROLES_SHA256",
                      "APO_HOLO_SCOPES_SHA256", "APO_PIPELINED_COMPLEX", "APO_YIELD_DOWNLOAD_RETRY",
                      "APO_COMPRESS_SCREEN_EVIDENCE", "APO_SCALE_CONTRACT",
-                     "APO_ARCHIVED_CHAIN_INDEX", "APO_ARCHIVED_CHAIN_INDEX_SHA256")
+                     "APO_ARCHIVED_CHAIN_INDEX", "APO_ARCHIVED_CHAIN_INDEX_SHA256",
+                     "APO_CPU_BUDGET_ROOT", "APO_CPU_TASK_LIMIT", "APO_METADATA_BUDGET_ROOT",
+                     "APO_METADATA_REQUEST_LIMIT", "APO_ORDINARY_READBACK_WORKERS",
+                     "APO_ORDINARY_REVIEW_WORKERS", "APO_ORDINARY_PREFETCH", "APO_REVIEW_DEPOSITED_REGISTER",
+                     "APO_COMPLEX_REVIEW_WORKERS", "APO_OVERLAP_BRANCHES",
+                     "APO_TARGET_CCD", "APO_TARGET_CCD_SHA256", "APO_REVIEW_THREE_ANCHOR_NEIGHBOR")
         options = dict(freeze_sha256=sha(freeze), launcher=str(launcher),
                        launcher_sha256=sha(launcher), code_sha256=sha(Path(__file__)),
+                       active_windows=active_windows,
                        policy_sha256=sha(Path(os.environ["APO_POLICY"])),
                        environment={k: os.getenv(k) for k in env_names})
         if registration.is_file():
@@ -110,36 +123,50 @@ def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0):
                 raise ValueError("queue input, launcher or environment changed")
         else:
             durable_json(registration, options)
-        attempted = Counter()
-        for name in parts:
-            part = Path(name).stem
-            destination = state / (part + ".json")
-            previous = read_json(destination) if destination.is_file() else None
-            pointer = runs / part / "current_consumption.json"
-            if previous and previous["state"] == "SEALED" and pointer.is_file() and (
-                    previous["pointer_sha256"] == sha(pointer)):
-                attempted["reused"] += 1
-                continue
-            if sum(attempted[k] for k in ("sealed", "needs_attention")) >= maximum or (
-                    state / "pause.request").exists():
-                break
-            if reserve_bytes:
-                available = {str(path): free_space(path) for path in
-                             (runs, Path(os.environ["APO_POOL"]))}
-                if min(available.values()) < reserve_bytes:
-                    durable_json(state / "space_pause.json", dict(
-                        next_part=part, free_bytes=available, reserve_bytes=reserve_bytes, updated_utc=now()))
-                    attempted["space_paused"] += 1
-                    break
+        def work(part):
             with (state / (part + ".log")).open("a", encoding="utf-8") as log:
                 log.write(f"\n--- {now()} {part} ---\n")
                 log.flush()
                 try:
-                    result = run_window(launcher, runs / part, part, log, freeze)
+                    return run_window(launcher, runs / part, part, log, freeze, queue_lock=lease)
                 except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
-                    result = dict(state="NEEDS_ATTENTION", error=str(error))
-            durable_json(destination, dict(result, updated_utc=now()))
-            attempted["sealed" if result["state"] == "SEALED" else "needs_attention"] += 1
+                    return dict(state="NEEDS_ATTENTION", error=str(error))
+
+        attempted = Counter()
+        pending = {}
+
+        def collect_one_wave():
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for job in done:
+                result = job.result()
+                durable_json(pending.pop(job), dict(result, updated_utc=now()))
+                attempted["sealed" if result["state"] == "SEALED" else "needs_attention"] += 1
+
+        with ThreadPoolExecutor(max_workers=active_windows) as pool:
+            for name in parts:
+                part = Path(name).stem
+                destination = state / (part + ".json")
+                previous = read_json(destination) if destination.is_file() else None
+                pointer = runs / part / "current_consumption.json"
+                if previous and previous["state"] == "SEALED" and pointer.is_file() and (
+                        previous["pointer_sha256"] == sha(pointer)):
+                    attempted["reused"] += 1
+                    continue
+                if len(pending) == active_windows:
+                    collect_one_wave()
+                if attempted["started"] >= maximum or (state / "pause.request").exists():
+                    break
+                if reserve_bytes:
+                    available = {str(path): free_space(path) for path in (runs, Path(os.environ["APO_POOL"]))}
+                    if min(available.values()) < reserve_bytes:
+                        durable_json(state / "space_pause.json", dict(
+                            next_part=part, free_bytes=available, reserve_bytes=reserve_bytes, updated_utc=now()))
+                        attempted["space_paused"] += 1
+                        break
+                pending[pool.submit(work, part)] = destination
+                attempted["started"] += 1
+            while pending:
+                collect_one_wave()
         return dict(windows=len(parts), **attempted)
 
 
@@ -147,6 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launcher", type=Path)
     parser.add_argument("--max-windows", required=True, type=int)
+    parser.add_argument("--active-windows", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--reserve-gib", type=int, default=0,
                         help="pause before a new window if the Run or pool filesystem falls below this reserve")
     args = parser.parse_args()
@@ -155,7 +183,7 @@ def main():
     freeze = Path(os.environ["APO_FREEZE"]).resolve(strict=True)
     runs = Path(os.environ["APO_RUNS"]).resolve()
     result = run_queue(args.launcher.resolve(strict=True), freeze, runs, args.max_windows,
-                       args.reserve_gib * (1024 ** 3))
+                       args.reserve_gib * (1024 ** 3), active_windows=args.active_windows)
     print(json.dumps(result, sort_keys=True))
     return int(bool(result.get("needs_attention") or result.get("space_paused")))
 

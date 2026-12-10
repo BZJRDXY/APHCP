@@ -1,6 +1,8 @@
 """Independently review frozen ordinary batches and open approved copies for downstream use."""
 
 import argparse
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import importlib.util
 import json
@@ -10,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import zlib
 from contextlib import closing
 from pathlib import Path
 
@@ -125,79 +128,197 @@ def selector(row):
     return {k: row[k] for k in ("system_id", "candidate", "copy", "pair_sha256")}
 
 
-def review(run, scorer_file, expected_sha, destination):
-    started = time.monotonic()
+_ORDINARY_SCORER = None
+
+
+def load_ordinary_scorer(scorer_file, expected_sha):
     require(sha(scorer_file) == expected_sha, "independent scorer fingerprint differs")
-    samples, sites = sealed(run)
-    policy = current_decisions(run, required=True)
-    sys.path.insert(0, str(scorer_file.resolve().parent))
+    parent = str(scorer_file.resolve().parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
     spec = importlib.util.spec_from_file_location("aphcp_bound_review", scorer_file)
     scorer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scorer)
-    results, counts, pairs = [], dict.fromkeys(sites, 0), dict.fromkeys(sites, 0)
+    return scorer
+
+
+def ordinary_scorer_worker(parent_pid):
+    from apo_c_site_fetch import exit_with_controller
+
+    exit_with_controller(parent_pid)
+
+
+def ordinary_verdict(scorer, job):
+    from apo_c_worker_budget import cpu_lease
+
+    subject, record, flags, key = job
+    with cpu_lease():
+        try:
+            if os.getenv("APO_REVIEW_DEPOSITED_REGISTER", "0") == "1":
+                from apo_independent_register import independently_score
+                verdict = independently_score(scorer, subject, record, flags)
+            else:
+                verdict = scorer.decide(subject, record, flags)
+        except (ValueError, KeyError, IndexError, ArithmeticError) as error:
+            verdict = dict(status="unresolved_independent_measurement",
+                           reason=f"{type(error).__name__}: {error}")
+    return dict(key, verdict=verdict)
+
+
+def ordinary_scorer_task(item):
+    global _ORDINARY_SCORER
+    scorer_file, expected_sha, jobs = item
+    if _ORDINARY_SCORER is None:
+        _ORDINARY_SCORER = load_ordinary_scorer(scorer_file, expected_sha)
+    return [ordinary_verdict(_ORDINARY_SCORER, job) for job in jobs]
+
+
+def ordinary_pair_jobs(path, samples, policy):
+    content = path.read_bytes()
+    raw = json.loads(content)
+    if readback_pending(path, raw):
+        return []
+    sid, candidate = raw["system_id"], raw["pdb"]
+    require(path.parent.parent.name == sid.replace(":", "_")
+            and path.name == candidate + ".verified.json", "receipt path mismatch")
+    sample = samples[sid]
+    subject = dict(holo_identity=sample["identity"], source_mmcif=dict(
+        path=sample["source_uri"], sha256=sample["identity"]["source_sha256"]))
+    records = policy.receipt(raw)["records"]
+    if records:
+        require(sha(Path(sample["source_uri"])) == subject["source_mmcif"]["sha256"],
+                "Holo original changed")
+    digest = hashlib.sha256(content).hexdigest()
+    jobs = []
+    for rec in records:
+        require(rec["holo_identity"] == sample["identity"] and rec["system_id"] == sid
+                and rec["candidate"] == candidate, "record identity mismatch")
+        require(sha(Path(rec["apo_original"]["path"])) == rec["apo_original"]["sha256"],
+                "Apo original changed")
+        flags = ["all_copies"]
+        if rec.get("peripheral_surface_check_required"):
+            flags.append("peripheral_surface")
+        key = dict(system_id=sid, candidate=candidate, copy=rec["apo_observation"], pair_sha256=digest)
+        jobs.append((subject, rec, flags, key))
+    return jobs
+
+
+def ordinary_cache_key(jobs, scorer_sha, policy_binding, release_sha):
+    datum = dict(scorer_sha256=scorer_sha, release_sha256=release_sha,
+                 deposited_register=os.getenv("APO_REVIEW_DEPOSITED_REGISTER", "0"),
+                 policy=policy_binding, selectors=[job[3] for job in jobs])
+    return hashlib.sha256(json.dumps(datum, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def ordinary_release_digest():
+    manifest = Path(__file__).resolve().parents[2] / "isolated_source_manifest.json"
+    return sha(manifest) if manifest.is_file() else sha(Path(__file__))
+
+
+def read_prefetched(cache, key, jobs):
+    if not cache.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)) as db:
+            result = db.execute("SELECT compressed_json FROM reviews WHERE key=?", (key,)).fetchone()
+        if result is None:
+            return None
+        rows = json.loads(zlib.decompress(result[0]))
+        if [selector(r) for r in rows] == [job[3] for job in jobs] and all(
+                isinstance(r["verdict"]["status"], str) for r in rows):
+            return rows
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, zlib.error):
+        pass
+    return None
+
+
+def review_pool(workers):
+    return ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
+                               initializer=ordinary_scorer_worker, initargs=(os.getpid(),))
+
+
+def prefetch_review(run, scorer_file, expected_sha, workers):
+    from apo_c_site_fetch import exit_with_controller
+
+    exit_with_controller(os.getppid())
+    require(1 <= workers <= 8, "invalid prefetch review budget")
+    require(sha(scorer_file) == expected_sha, "independent scorer fingerprint differs")
+    cache = run / "independent_prefetch.sqlite"
+    release_sha = ordinary_release_digest()
+    seen = set()
+    with review_pool(workers) as pool, closing(sqlite3.connect(cache)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS reviews (key TEXT PRIMARY KEY, compressed_json BLOB NOT NULL) WITHOUT ROWID")
+        db.commit()
+        while not (run / "dispatch_closeout.json").is_file():
+            if not all((run / name).is_file() for name in (
+                    "dispatch_registration.json", "dispatch_discovery.json", "online_policy.json")):
+                time.sleep(0.25)
+                continue
+            samples = {v["id"]: v for v in read_json(run / "samples.json")}
+            policy = current_decisions(run, required=True)
+            ready = []
+            for path in sorted(run.glob("by_site/*/deliveries/*.verified.json")):
+                stamp = (path, path.stat().st_mtime_ns)
+                if stamp in seen:
+                    continue
+                try:
+                    jobs = ordinary_pair_jobs(path, samples, policy)
+                except (FileNotFoundError, ValueError):
+                    # The sealed review independently verifies final artifacts.
+                    continue
+                seen.add(stamp)
+                if not jobs:
+                    continue
+                key = ordinary_cache_key(jobs, expected_sha, policy.binding, release_sha)
+                if read_prefetched(cache, key, jobs) is None:
+                    ready.append((key, (scorer_file, expected_sha, jobs)))
+            with db:
+                for key, rows in zip((q[0] for q in ready),
+                                     pool.map(ordinary_scorer_task, (q[1] for q in ready), chunksize=1)):
+                    payload = json.dumps(rows, default=lambda v: v.item(), allow_nan=False,
+                                         separators=(",", ":")).encode("utf-8")
+                    db.execute("INSERT OR REPLACE INTO reviews VALUES (?, ?)", (key, zlib.compress(payload, 1)))
+            time.sleep(0.75)
+
+
+def review(run, scorer_file, expected_sha, destination):
+    started = time.monotonic()
+    workers = int(os.getenv("APO_ORDINARY_REVIEW_WORKERS", "1"))
+    require(1 <= workers <= 16, "invalid ordinary review process budget")
+    samples, sites = sealed(run)
+    policy = current_decisions(run, required=True)
+    groups, results, counts, pairs = [], [], dict.fromkeys(sites, 0), dict.fromkeys(sites, 0)
+    use_cache = os.getenv("APO_ORDINARY_PREFETCH", "0") == "1"
+    hits = 0
+    release_sha = ordinary_release_digest() if use_cache else None
     for path in sorted(run.glob("by_site/*/deliveries/*.verified.json")):
-        raw = read_json(path)
-        if readback_pending(path, raw):
-            continue
-        sid, candidate = raw["system_id"], raw["pdb"]
-        require(
-            path.parent.parent.name == sid.replace(":", "_")
-            and path.name == candidate + ".verified.json",
-            "receipt path mismatch",
-        )
-        sample = samples[sid]
-        subject = dict(
-            holo_identity=sample["identity"],
-            source_mmcif=dict(
-                path=sample["source_uri"], sha256=sample["identity"]["source_sha256"]
-            ),
-        )
-        records = policy.receipt(raw)["records"]
-        if records:
-            require(
-                sha(Path(sample["source_uri"])) == subject["source_mmcif"]["sha256"],
-                "Holo original changed",
-            )
+        jobs = ordinary_pair_jobs(path, samples, policy)
+        if jobs:
+            sid = jobs[0][3]["system_id"]
             pairs[sid] += 1
-        digest = sha(path)
-        for rec in records:
-            require(
-                rec["holo_identity"] == sample["identity"]
-                and rec["system_id"] == sid
-                and rec["candidate"] == candidate,
-                "record identity mismatch",
-            )
-            require(
-                sha(Path(rec["apo_original"]["path"])) == rec["apo_original"]["sha256"],
-                "Apo original changed",
-            )
-            flags = ["all_copies"]
-            if rec.get("peripheral_surface_check_required"):
-                flags.append("peripheral_surface")
-            try:
-                result = scorer.decide(subject, rec, flags)
-            except (ValueError, KeyError, IndexError, ArithmeticError) as error:
-                result = dict(
-                    status="unresolved_independent_measurement",
-                    reason=f"{type(error).__name__}: {error}",
-                )
-            results.append(
-                dict(
-                    system_id=sid,
-                    candidate=candidate,
-                    copy=rec["apo_observation"],
-                    pair_sha256=digest,
-                    verdict=result,
-                )
-            )
-            counts[sid] += 1
-    require(
-        all(
-            (counts[k], pairs[k]) == (s["qualified_copies"], s["qualified_pairs"])
-            for k, s in sites.items()
-        ),
-        "copy inventory mismatch",
-    )
+            counts[sid] += len(jobs)
+            cached = None
+            if use_cache:
+                key = ordinary_cache_key(jobs, expected_sha, policy.binding, release_sha)
+                cached = read_prefetched(run / "independent_prefetch.sqlite", key, jobs)
+            if cached is None:
+                groups.append((len(results), jobs))
+            else:
+                hits += len(cached)
+            results.append(cached)
+    require(all((counts[k], pairs[k]) == (s["qualified_copies"], s["qualified_pairs"])
+                for k, s in sites.items()), "copy inventory mismatch")
+    require(sha(scorer_file) == expected_sha, "independent scorer fingerprint differs")
+    if workers > 1 and len(groups) > 1:
+        with review_pool(min(workers, len(groups))) as pool:
+            work = ((scorer_file, expected_sha, jobs) for _, jobs in groups)
+            for (i, _), rows in zip(groups, pool.map(ordinary_scorer_task, work, chunksize=1)):
+                results[i] = rows
+    elif groups:
+        scorer = load_ordinary_scorer(scorer_file, expected_sha)
+        for i, jobs in groups:
+            results[i] = [ordinary_verdict(scorer, job) for job in jobs]
+    results = [row for group in results for row in group]
     receipt = dict(
         schema=1,
         dispatch_sha256=sha(run / "dispatch_closeout.json"),
@@ -217,6 +338,7 @@ def review(run, scorer_file, expected_sha, destination):
     return dict(
         review_sha256=sha(destination),
         copies=len(results),
+        prefetched_copies=hits,
         review_seconds=round(time.monotonic() - started, 2),
     )
 

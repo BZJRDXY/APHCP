@@ -746,7 +746,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
                cache_runs=None, cache_before=None, priority=True, *, resume=False, rounds=False, async_delivery=False,
                release_retry_slot=False, defer_ineligible_holo=False, max_assembly_instances=128,
                require_use_policy=False, resolve_sealed_originals=False, shared_fetch_root=None,
-               require_independent_first=False, network_revision_limit=None, log_worker_metadata=False):
+               require_independent_first=False, network_revision_limit=None, log_worker_metadata=False,
+               delivery_workers=1):
     if online:
         # Check the complete worker/export bundle before creating run state.
         from apo_c_site_fetch import validate_online_bundle
@@ -796,6 +797,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
                               ("defer_ineligible_holo", defer_ineligible_holo)):
             if enabled:
                 policy[name] = True
+        if delivery_workers != 1:
+            policy["delivery_workers"] = delivery_workers
         if max_assembly_instances != 128:
             policy["max_assembly_instances"] = max_assembly_instances
         if binding is not None:
@@ -868,7 +871,8 @@ def run_screen(root, workers, prefilter, online=False, fetch_workers=2, max_atte
                                         shared_fetch_root=Path(policy["shared_fetch_root"]) if shared_fetch_root else None,
                                         require_independent_first=require_independent_first,
                                         network_revision_limit=network_revision_limit,
-                                        log_worker_metadata=log_worker_metadata)
+                                        log_worker_metadata=log_worker_metadata,
+                                        delivery_workers=delivery_workers)
         except Exception:
             checkpoint("interrupted")
             raise

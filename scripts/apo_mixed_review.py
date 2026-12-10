@@ -5,6 +5,8 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 import hashlib
 import json
+import multiprocessing as mp
+import os
 from pathlib import Path
 import re
 import time
@@ -256,6 +258,20 @@ def assess_copy(record, raw, science, context):
                 reason="unrecognized complex scientific verdict")
 
 
+_PARALLEL_REVIEW_MEASURE = None
+
+
+def _parallel_review_task(job):
+    from apo_c_worker_budget import cpu_lease
+
+    with cpu_lease():
+        return _PARALLEL_REVIEW_MEASURE(job)
+
+
+def selector_fields(row):
+    return {key: row[key] for key in ("system_id","candidate","copy","pair_sha256")}
+
+
 def review_complex(run, scorer_path, scorer_sha256, destination):
     """Independently measure every eligible observation in a sealed complex dispatch."""
     run, scorer_path, destination = Path(run).resolve(), Path(scorer_path).resolve(), Path(destination)
@@ -277,7 +293,8 @@ def review_complex(run, scorer_path, scorer_sha256, destination):
     def fingerprint(path):
         return sha(Path(path))
 
-    for path in sorted(run.glob("by_site/*/deliveries/*.verified.json")):
+    jobs = []
+    for position,path in enumerate(sorted(run.glob("by_site/*/deliveries/*.verified.json"))):
         raw = read_json(path)
         if readback_pending(path, raw):
             continue
@@ -293,6 +310,24 @@ def review_complex(run, scorer_path, scorer_sha256, destination):
         sample = samples[sid]
         pair_counts[sid] += 1
         digest = fingerprint(path)
+        size = sum(Path(asset).stat().st_size for asset in
+                   {rec["apo_assembly"]["path"] for rec in eligible if rec.get("apo_assembly")})
+        count = len(eligible)
+        chunk = count
+        if count >= 12:
+            chunk = 2 if size >= 8 * 1024 * 1024 else 6
+        for lower in range(0,count,chunk):
+            upper=min(lower+chunk,count)
+            weight=(upper-lower)*(1+size/150000)
+            jobs.append((position,lower,upper,path,digest,sid,candidate,weight))
+
+    def measure(job):
+        nonlocal active_sid, context
+        position,lower,upper,path,digest,sid,candidate,_ = job
+        require(fingerprint(path)==digest and sha(path)==digest,"complete receipt changed after dispatch")
+        raw=read_json(path)
+        eligible=policy.receipt(raw)["records"]
+        sample=samples[sid]
         if sid != active_sid:
             active_sid = sid
             for name in ("original", "units", "crystal", "asset_index", "checked"):
@@ -301,13 +336,14 @@ def review_complex(run, scorer_path, scorer_sha256, destination):
                 context = holo_context(sample, science)
             except MEASUREMENT_ERRORS as error:
                 context = error
-        for record in eligible:
+        local_keys, local_records=set(),[]
+        for record in eligible[lower:upper]:
             require((record["system_id"], record["candidate"], record["holo_identity"], record["holo_original"])
                     == (sid, candidate, sample["identity"], sample["source_uri"]), "complete record identity mismatch")
             selector = dict(system_id=sid, candidate=candidate, copy=record["apo_observation"], pair_sha256=digest)
             key = json.dumps(selector, sort_keys=True)
-            require(key not in selectors, "duplicate complete independent selector")
-            selectors.add(key)
+            require(key not in local_keys, "duplicate complete independent selector")
+            local_keys.add(key)
             try:
                 if isinstance(context, Exception):
                     raise context
@@ -325,8 +361,36 @@ def review_complex(run, scorer_path, scorer_sha256, destination):
                 verdict = json.loads(json.dumps(verdict, default=lambda v: v.item(), allow_nan=False))
             except MEASUREMENT_ERRORS as error:
                 verdict = dict(status="unresolved_independent_measurement", reason=f"{type(error).__name__}: {error}")
-            records.append(dict(selector, verdict=verdict))
-            inventory[sid] += 1
+            local_records.append(dict(selector, verdict=verdict))
+        require(len(local_records)==upper-lower,"complete review work count differs")
+        return position,lower,local_records
+
+    workers=int(os.getenv("APO_COMPLEX_REVIEW_WORKERS","1"))
+    require(1<=workers<=32,"invalid complex review process budget")
+    if workers>1 and len(jobs)>1:
+        global _PARALLEL_REVIEW_MEASURE
+        _PARALLEL_REVIEW_MEASURE=measure
+        try:
+            with mp.get_context("fork").Pool(min(workers,len(jobs))) as pool:
+                measured=list(pool.imap_unordered(_parallel_review_task,sorted(jobs,key=lambda task:-task[-1]),chunksize=1))
+        finally:
+            _PARALLEL_REVIEW_MEASURE=None
+    else:
+        measured=[measure(job) for job in jobs]
+    require(len(measured)==len(jobs),"incomplete parallel review")
+    for position,lower,reviewed in sorted(measured):
+        for row in reviewed:
+            key=json.dumps(selector_fields(row),sort_keys=True)
+            require(key not in selectors,"duplicate complete independent selector")
+            selectors.add(key)
+            inventory[row["system_id"]]+=1
+            records.append(row)
+    checked_paths=set()
+    for _,_,_,path,digest,_,_,_ in jobs:
+        if path in checked_paths:
+            continue
+        require(sha(path)==digest,"complete receipt changed during review")
+        checked_paths.add(path)
     require(all((inventory[sid], pair_counts[sid]) == (site["qualified_copies"], site["qualified_pairs"])
                 for sid, site in sites.items()), "complete copy inventory differs from the dispatch seal")
     sealed(run)

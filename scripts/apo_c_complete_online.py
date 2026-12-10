@@ -19,14 +19,19 @@ from holo_archive_runtime import durable_json
 
 @contextmanager
 def log_metadata_traffic(root):
+    from apo_c_worker_budget import metadata_lease
+
     send=requests.Session.send
     ledger=root/"complete_http_transactions.jsonl"
     def wrapped(session,request,**kwargs):
         target=urlsplit(request.url)
         start=time.monotonic()
         row={"endpoint":target.netloc+target.path,"started_utc":now(),"bytes":0}
+        request_started = None
         try:
-            response=send(session,request,**kwargs)
+            with metadata_lease():
+                request_started = time.monotonic()
+                response=send(session,request,**kwargs)
         except requests.RequestException as error:
             row["status"]=type(error).__name__
             raise
@@ -34,7 +39,11 @@ def log_metadata_traffic(root):
             row.update(status=response.status_code,bytes=len(response.content))
             return response
         finally:
-            row["elapsed_s"]=round(time.monotonic()-start,4)
+            finished = time.monotonic()
+            row["elapsed_s"] = round(finished - start, 4)
+            if request_started is not None:
+                row["metadata_slot_wait_s"] = round(request_started - start, 4)
+                row["response_s"] = round(finished - request_started, 4)
             encoded=(json.dumps(row,sort_keys=True)+"\n").encode()
             with ledger.open("ab",buffering=0) as out:
                 out.write(encoded)

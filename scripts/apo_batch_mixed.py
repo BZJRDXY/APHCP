@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import time
 import re
@@ -288,6 +289,36 @@ def batch(root, freeze, name):
             bound = {"path": archive, "sha256": archive_sha}
             settings["archived_chain_index"] = {"path": str(checked_index(bound)), "sha256": archive_sha}
         opts["complete_scale_settings"] = settings
+    from apo_c_worker_budget import binding as cpu_binding, metadata_binding
+
+    readback = int(os.getenv("APO_ORDINARY_READBACK_WORKERS", "0"))
+    review_workers = int(os.getenv("APO_ORDINARY_REVIEW_WORKERS", "1"))
+    overlap = os.getenv("APO_OVERLAP_BRANCHES", "0")
+    require(0 <= readback <= 8 and 1 <= review_workers <= 16 and overlap in ("0", "1"),
+            "invalid ordinary pipeline budget")
+    register_review = os.getenv("APO_REVIEW_DEPOSITED_REGISTER", "0")
+    require(register_review in ("0", "1"), "invalid deposited residue review mode")
+    if register_review == "1":
+        opts["review_deposited_register"] = True
+    prefetch = os.getenv("APO_ORDINARY_PREFETCH", "0")
+    require(prefetch in ("0", "1"), "invalid ordinary prefetch mode")
+    if prefetch == "1":
+        opts["ordinary_prefetch"] = True
+    if readback:
+        opts["ordinary_readback_workers"] = readback
+    if review_workers != 1:
+        opts["ordinary_review_workers"] = review_workers
+    budget = cpu_binding()
+    if budget is not None:
+        opts["cpu_budget"] = budget
+    if metadata := metadata_binding():
+        opts["metadata_budget"] = metadata
+    if overlap == "1":
+        require(budget is not None, "overlapping branches require a shared CPU budget")
+        opts["overlap_branches"] = True
+    if 'APO_COMPLEX_REVIEW_WORKERS' in os.environ:
+        opts['complex_review_workers'] = int(os.environ['APO_COMPLEX_REVIEW_WORKERS'])
+        require(1 <= opts['complex_review_workers'] <= 32, 'invalid complex review workers')
     require(opts['cold'] >= 0 and opts['limit'] >= 1 and opts['wall'] >= 200
             and 1 <= opts['workers'] <= 32 and 1 <= opts['candidate_seconds'] <= opts['wall'],
             'invalid resource budget')
@@ -316,9 +347,9 @@ def batch(root, freeze, name):
           roster_sha256=sha(roster), role_sha256=role_sha, scope_sha256=scope_sha, observed_review_sha256=observed_sha, cold_by_branch=budgets,
           seconds_by_branch=seconds, policy_source_sha256=sha(Path(opts['policy'])),
           code={p.name:sha(p) for p in sorted(CODE.glob('*.py'))}, launcher_sha256=sha(CODE/'apo_batch.sh')))
-    for key, cohort in groups.items():
+    def run_branch(key, cohort):
         if not cohort:
-            continue
+            return
         child = root / key
         if key == 'ordinary':
             directory = root / 'ordinary_freeze'
@@ -330,25 +361,50 @@ def batch(root, freeze, name):
                 role_file = directory/'roles.json'
                 fixed(role_file, {c['id']:roles[c['id']] for c in cohort if c['id'] in roles})
                 opts_role = ['--role-review',role_file]
-            invoke(sys.executable, 'apo_c_ordinary_dispatch.py', child, '--freeze',directory/'freeze.json',
-                   '--batch',name,'--policy',root/'use_decisions.json','--shared-pool',opts['pool'],
-                   '--cache-runs',opts['cache'],'--cache-before',opts['cutoff'],'--coordinate-revisions',budgets[key],
-                   '--candidate-limit',opts['limit'],'--workers',opts['workers'],
-                   '--discovery-seconds',min(1800,seconds[key]//2),
-                   '--dispatch-seconds',seconds[key],*opts_role,
-                   *(['--release-retry-slot'] if opts.get('yield_download_retry') else []),
-                   *(['--compress-screen-evidence'] if opts.get('compress_screen_evidence') else []),
-                   *(['--ordinary-assembly-cache', opts['ordinary_assembly_cache'],
-                      '--sifts-candidate-cache', opts['sifts_candidate_cache']]
-                     if opts.get('ordinary_assembly_cache') else []),
-                   *(['--gzip-assemblies'] if opts.get('gzip_assemblies') else []),
-                   *(['--review-three-anchor-neighbor'] if opts.get('review_three_anchor_neighbor') else []))
+            prefetched = None
+            if opts.get("ordinary_prefetch") and not (child / "dispatch_closeout.json").is_file():
+                child.mkdir(parents=True, exist_ok=True)
+                with (child / "prefetch_review.log").open("ab", buffering=0) as log:
+                    prefetched = subprocess.Popen(
+                        [opts["review_python"], "-B", str(CODE / "apo_batch_prefetch.py"),
+                         str(child), opts["scorer"], opts["scorer_sha"], str(min(review_workers, 4))],
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                invoke(sys.executable, 'apo_c_ordinary_dispatch.py', child, '--freeze',directory/'freeze.json',
+                       '--batch',name,'--policy',root/'use_decisions.json','--shared-pool',opts['pool'],
+                       '--cache-runs',opts['cache'],'--cache-before',opts['cutoff'],'--coordinate-revisions',budgets[key],
+                       '--candidate-limit',opts['limit'],'--workers',opts['workers'],
+                       *(['--readback-workers', opts['ordinary_readback_workers']] if opts.get('ordinary_readback_workers') else []),
+                       '--discovery-seconds',min(1800,seconds[key]//2),
+                       '--dispatch-seconds',seconds[key],*opts_role,
+                       *(['--release-retry-slot'] if opts.get('yield_download_retry') else []),
+                       *(['--compress-screen-evidence'] if opts.get('compress_screen_evidence') else []),
+                       *(['--ordinary-assembly-cache', opts['ordinary_assembly_cache'],
+                          '--sifts-candidate-cache', opts['sifts_candidate_cache']]
+                         if opts.get('ordinary_assembly_cache') else []),
+                       *(['--gzip-assemblies'] if opts.get('gzip_assemblies') else []),
+                       *(['--review-three-anchor-neighbor'] if opts.get('review_three_anchor_neighbor') else []))
+            finally:
+                if prefetched is not None:
+                    try:
+                        prefetched.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        prefetched.terminate()
+                        prefetched.wait(timeout=10)
             invoke(opts['review_python'],'apo_batch_release.py','review',child,opts['scorer'],opts['scorer_sha'],child/'independent.json')
             if not (root / 'current_consumption.json').exists():
                 publish_ordinary_availability(root, child / 'independent.json')
         else:
             screen_complex(child, cohort, opts, budgets[key], seconds[key], roles, scopes, binding)
             invoke(sys.executable,'apo_mixed_review.py',child,opts['scorer'],opts['scorer_sha'],child/'independent.json')
+    if opts.get("overlap_branches") and all(groups.values()):
+        with ThreadPoolExecutor(2) as pool:
+            tasks = [pool.submit(run_branch, key, cohort) for key, cohort in groups.items()]
+            for task in tasks:
+                task.result()
+    else:
+        for key, cohort in groups.items():
+            run_branch(key, cohort)
     return combine(root, routes, opts['scorer_sha'])
 
 
