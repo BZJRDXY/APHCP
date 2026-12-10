@@ -88,6 +88,48 @@ def test_timed_out_delivery_does_not_stop_next_candidate(tmp_path, monkeypatch):
     assert plan["tasks"][0]["preserve_released_first"]
 
 
+def test_crystal_frame_readback_only_holds_the_affected_candidate(tmp_path, monkeypatch):
+    class Policy:
+        def receipt(self, record):
+            return record
+
+    monkeypatch.setattr(decisions, "resolve_publication", lambda path: (path, Policy()))
+    system = "holo:1ABC:frame"
+    site = site_path(tmp_path, system)
+    for pdb in ("2ABC", "3ABC", "4ABC"):
+        write_json(site / "screen" / pdb / "screen.json", {"status": "PASS"})
+        write_json(site / "screen" / pdb / "evidence.json", {"candidate_source": {}})
+
+    message = "Grids work only with the standard orientation of crystal frame (SCALEn)"
+    frames = {"message": message}
+    exec(compile("def build_neighbor_index():\n    raise RuntimeError(message)\n"
+                 "def candidate_neighborhood():\n    return build_neighbor_index()\n",
+                 "apo_c_site_guard.py", "exec"), frames)
+    exec(compile("def real_site(*args):\n    return candidate_neighborhood()\n",
+                 "verify_apo_c_coordinate_screen.py", "exec"), frames)
+
+    assert publish_pair(tmp_path, system, "2ABC", frames["real_site"]) is None
+    held = read_json(site / "deliveries" / "2ABC.rejected.json")
+    assert held["reason"] == (
+        "PHYSICAL_READBACK_SCOPE_UNRESOLVED: unsupported crystal frame orientation (SCALEn)"
+    )
+    assert held["screen_sha256"] == sha(site / "screen" / "2ABC" / "screen.json")
+    assert not (site / "deliveries" / "2ABC.verified.json").exists()
+
+    def fast(*args):
+        return {"records": [{}], "system_id": system, "pdb": "3ABC",
+                "screen_sha256": sha(site / "screen" / "3ABC" / "screen.json")}
+
+    assert publish_pair(tmp_path, system, "3ABC", fast)["records"]
+
+    def different_source(*args):
+        raise RuntimeError(message)
+
+    with pytest.raises(RuntimeError, match="standard orientation"):
+        publish_pair(tmp_path, system, "4ABC", different_source)
+    assert not (site / "deliveries" / "4ABC.rejected.json").exists()
+
+
 
 @pytest.mark.parametrize("user_pause, expected", [(False, "screened_with_source_gaps"), (True, "paused")])
 def test_complex_window_preserves_measurement_gaps_at_deadline(tmp_path, monkeypatch, user_pause, expected):

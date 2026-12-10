@@ -248,6 +248,18 @@ def unresolved_residue_scope(error):
             ("apo_c_complete_site.py", "single_receptor_conformer_clearance")} <= frames
 
 
+def unresolved_crystal_frame(error):
+    import traceback
+
+    if str(error) != "Grids work only with the standard orientation of crystal frame (SCALEn)":
+        return False
+    frames = {(Path(frame.filename).name, frame.name)
+              for frame in traceback.extract_tb(error.__traceback__)}
+    return {("apo_c_site_guard.py", "build_neighbor_index"),
+            ("apo_c_site_guard.py", "candidate_neighborhood"),
+            ("verify_apo_c_coordinate_screen.py", "real_site")} <= frames
+
+
 def missing_candidate_original(decision_path, error):
     from apo_c_screen_evidence import read_screen_evidence
 
@@ -282,7 +294,14 @@ def publish_pair(root, sid, pdb, deliver_pair):
     technical.parent.mkdir(parents=True, exist_ok=True)
     try:
         resolve_publication(root)
-        receipt = deliver_pair(root, sid, pdb)
+        try:
+            receipt = deliver_pair(root, sid, pdb)
+        except RuntimeError as error:
+            if not unresolved_crystal_frame(error):
+                raise
+            raise DeliveryGeometryRejected(
+                "PHYSICAL_READBACK_SCOPE_UNRESOLVED: unsupported crystal frame orientation (SCALEn)"
+            ) from error
         # A worker can complete after the controlling evidence changes. Raw
         # receipts contain observations; publication must use current eligibility.
         _, policy = resolve_publication(root)
