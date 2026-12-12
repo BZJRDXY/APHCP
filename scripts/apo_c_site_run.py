@@ -2,6 +2,8 @@
 from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
+from threading import Event, Thread
+from holo_archive_runtime import durable_json
 from pathlib import Path
 
 import hashlib
@@ -72,6 +74,71 @@ def writer_lock(path):
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
         yield lock.fileno()
+
+
+@contextmanager
+def active_dispatch_time(registration, budget, original_start, clock):
+    """Charge active work only. Reserve the next slice before starting it.
+
+    The dispatch lock serializes readers. A killed worker may lose one prepaid
+    slice, but waiting overnight does not use a new worker's remaining time.
+    Old registrations without checkpoints keep their original time limit.
+    """
+    root = registration.parent
+    path = root / "dispatch_time.json"
+    fingerprint = sha(registration)
+    if path.is_file():
+        saved = read_json(path)
+        if saved["registration_sha256"] != fingerprint:
+            raise ValueError("dispatch time ledger belongs to another registration")
+        used = saved["charged_seconds"]
+        if not 0 <= used <= budget:
+            raise ValueError("invalid active dispatch time ledger")
+    else:
+        used = max(0, clock.time() - original_start)
+    if used >= budget:
+        raise TimeoutError("registered dispatch time exhausted before continuing")
+    start = clock.monotonic()
+    stop = Event()
+    errors = []
+
+    expiry = clock.time() + budget - used
+
+    def record(reserve):
+        charged = min(budget, used + clock.monotonic() - start + reserve)
+        durable_json(path, dict(registration_sha256=fingerprint,
+                                charged_seconds=charged, active=bool(reserve), stop_epoch=expiry))
+
+    def checkpoint():
+        while not stop.wait(15):
+            try:
+                record(30)
+            except OSError as error:
+                errors.append(error)
+                durable_json(root / "pause.request.json", {"reason": "time_accounting_failed"})
+                break
+
+    record(30)
+    thread = Thread(target=checkpoint, daemon=True)
+    thread.start()
+    try:
+        yield start - used
+    finally:
+        stop.set()
+        thread.join()
+        record(0)
+    if errors:
+        raise errors[0]
+
+
+def complete_stop_epoch(root, registration):
+    ledger = root / "dispatch_time.json"
+    if not ledger.is_file():
+        return registration["stop_epoch"]
+    state = read_json(ledger)
+    if state["registration_sha256"] != sha(root / "online_policy.json"):
+        raise ValueError("complete time ledger belongs to another registration")
+    return state["stop_epoch"]
 
 
 def initialize(root, samples, meta, sources, prefilter):

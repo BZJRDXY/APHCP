@@ -86,7 +86,14 @@ def _inspect(reference):
     args = (block, identity['pdb_id'], identity['assembly'], identity['model_scope'])
     options = dict(verify=True, expanded=instances if expanded else None)
     check_reference_file(system['path'], system['sha256'])
-    observed, _ = export(Path(system['path']), *args, labels, **options)
+    try:
+        observed, _ = export(Path(system['path']), *args, labels,
+                             **({"verify_system_roundoff": True} if expanded else {}), **options)
+    except (ValueError, MappingError) as error:
+        raise HoloReferenceFileError(system['path'], system['sha256'],
+                                     'HOLO_SYSTEM_READBACK_MISMATCH') from error
+    if rounding := observed.get("coordinate_serialization_readback"):
+        context["system_coordinate_serialization_readback"] = rounding
     if (observed['sha256'] != system['sha256'] or observed['atom_count'] != artifact['atom_count']
             or observed['model_members'][context['source_model']] != artifact['model_members'][str(context['source_model'])]):
         raise ValueError('sealed Holo system readback differs from the indexed asset')

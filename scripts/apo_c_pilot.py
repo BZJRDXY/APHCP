@@ -62,6 +62,9 @@ def write_json(path, data):
 
 
 def read_json(path):
+    if path.name.endswith('.evidence.json.gz'):
+        with gzip.open(path, 'rt', encoding='utf8') as stream:
+            return json.load(stream)
     return json.loads(path.read_text(encoding='utf8'))
 
 

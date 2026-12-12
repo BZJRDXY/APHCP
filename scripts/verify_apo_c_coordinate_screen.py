@@ -1,6 +1,9 @@
 """Export each accepted assembly and validate the actual pocket and coordinates."""
 
 import argparse
+import gzip
+import os
+import tempfile
 import json
 import time
 from pathlib import Path
@@ -22,7 +25,7 @@ from apo_c_pilot import now, read_json, sha
 from apo_c_screen_evidence import read_screen_evidence
 from apo_c_site_run import query, site_path, writer_lock
 from apo_c_use_decisions import UsePolicyError, current_decisions
-from holo_archive_runtime import durable_json
+from holo_archive_runtime import durable_json, sync_path
 from holo_source_mapping import assembly_instances
 from scipy.spatial import cKDTree
 from verify_apo_c_autopilot import (
@@ -446,6 +449,24 @@ def independent_domain(holo, holo_path, candidate_path, proof):
     }
 
 
+def store_pair_evidence(path, evidence):
+    if path.suffix != ".gz":
+        durable_json(path, evidence)
+        return
+    data = json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf8")
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".evidence-") as directory:
+        temp = Path(directory) / path.name
+        with temp.open("wb") as stream:
+            stream.write(gzip.compress(data, compresslevel=1, mtime=0))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if gzip.decompress(temp.read_bytes()) != data:
+            raise ValueError("compressed candidate evidence differs on readback")
+        os.replace(temp, path)
+        if os.name == "posix":
+            sync_path(path.parent)
+
+
 def _native_receipt(root, sid, p):
     site = site_path(root, sid)
     folder, pth = site / "deliveries", site / "screen" / p
@@ -526,6 +547,8 @@ def _native_receipt(root, sid, p):
     # interruption cannot invalidate the evidence of an already published pair.
     evidence_name = p + (f".{fingerprint}.evidence.json" if first_verified else ".evidence.json")
     asset_record = folder / evidence_name
+    if cfg.get("compress_screen_evidence") and not asset_record.exists():
+        asset_record = folder / (evidence_name + ".gz")
     if asset_record.is_file() and read_json(asset_record).get("screen_sha256") == fingerprint:
         evidence["materialized_assemblies"] = read_json(asset_record)["materialized_assemblies"]
     else:
@@ -535,7 +558,7 @@ def _native_receipt(root, sid, p):
         evidence["materialized_assemblies"] = auto.materialize_candidate(
             evidence, p, folder, 0, include_routed=routing, **assembly_options)
     evidence["screen_sha256"] = fingerprint
-    durable_json(asset_record, evidence)
+    store_pair_evidence(asset_record, evidence)
     row = {"pdb": p, "evidence_path": str(asset_record)}
     delivered = auto.deliver_observations(case, holo, prepared, [row], folder, holo_reference=reference, include_routed=routing)
     if len(delivered) != len(result["copies"]):
@@ -643,7 +666,7 @@ def _native_receipt(root, sid, p):
         hashes[original['path']] = original['sha256']
     receipt = dict(system_id=sid, pdb=p, screen_sha256=fingerprint, records=records, audits=audits,
                    assets=assets, file_sha256=hashes, verified_utc=first_verified or now())
-    durable_json(checked, receipt)
+    durable_json(checked, receipt, compact=True)
     return receipt
 
 

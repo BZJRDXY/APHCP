@@ -3,8 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from contextlib import contextmanager
-from threading import Event, Thread, Timer
+from threading import Timer
 import shutil
 import re
 import time
@@ -14,7 +13,7 @@ from apo_c_complete_online import log_metadata_traffic, metadata_cost
 from apo_c_coordinate_screen import run_screen
 from apo_c_discovery_routes import holo_role_reviews, ordinary_admission, ordinary_route
 from apo_c_pilot import RcsbPageError, now, read_json, sha
-from apo_c_site_run import site_name, site_path, writer_lock
+from apo_c_site_run import active_dispatch_time, site_name, site_path, writer_lock
 from apo_c_use_decisions import controlled_locator, current_decisions, live_index
 from holo_archive_runtime import durable_json
 import requests
@@ -228,58 +227,8 @@ def closeout(root):
         frozen_utc=now()))
 
 
-@contextmanager
 def dispatch_budget(root, cfg, original_start):
-    """Charge active work only. Reserve the next slice before starting it.
-
-    The dispatch lock serializes readers. A killed worker may lose one prepaid
-    slice, but waiting overnight does not use a new worker's remaining time.
-    Old registrations without checkpoints keep their original time limit.
-    """
-    registration = root / "dispatch_registration.json"
-    path = root / "dispatch_time.json"
-    fingerprint = sha(registration)
-    budget = cfg["dispatch_s"]
-    if path.is_file():
-        saved = read_json(path)
-        if saved["registration_sha256"] != fingerprint:
-            raise ValueError("dispatch time ledger belongs to another registration")
-        used = saved["charged_seconds"]
-        if not 0 <= used <= budget:
-            raise ValueError("invalid active dispatch time ledger")
-    else:
-        used = max(0, time.time() - original_start)
-    if used >= budget:
-        raise TimeoutError("registered ordinary dispatch time exhausted before continuing")
-    start = time.monotonic()
-    stop = Event()
-    errors = []
-
-    def record(reserve):
-        charged = min(budget, used + time.monotonic() - start + reserve)
-        durable_json(path, dict(registration_sha256=fingerprint,
-                                charged_seconds=charged, active=bool(reserve)))
-
-    def checkpoint():
-        while not stop.wait(15):
-            try:
-                record(30)
-            except OSError as error:
-                errors.append(error)
-                durable_json(root / "pause.request.json", {"reason": "time_accounting_failed"})
-                break
-
-    record(30)
-    thread = Thread(target=checkpoint, daemon=True)
-    thread.start()
-    try:
-        yield start - used
-    finally:
-        stop.set()
-        thread.join()
-        record(0)
-    if errors:
-        raise errors[0]
+    return active_dispatch_time(root / "dispatch_registration.json", cfg["dispatch_s"], original_start, time)
 
 
 def main():

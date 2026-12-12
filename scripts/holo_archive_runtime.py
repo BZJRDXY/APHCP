@@ -20,13 +20,16 @@ def sync_path(path):
         os.close(fd)
 
 
-def durable_json(path, value):
+def durable_json(path, value, *, compact=False):
     """Publish fully written JSON; on Linux persist the directory rename too."""
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf8', newline='\n',
                                      prefix=f'.{path.name}.', dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
-            json.dump(value, f, ensure_ascii=False, indent=2, sort_keys=True)
+            if compact:
+                json.dump(value, f, ensure_ascii=False, separators=(',', ':'), sort_keys=True)
+            else:
+                json.dump(value, f, ensure_ascii=False, indent=2, sort_keys=True)
             f.write('\n'); f.flush(); os.fsync(f.fileno())
         except BaseException:
             f.close(); temp.unlink(missing_ok=True)

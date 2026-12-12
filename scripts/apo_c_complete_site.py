@@ -30,7 +30,7 @@ from apo_c_site_fetch import DeliveryGeometryRejected, publish_pair
 from apo_c_site_guard import (
     NEIGHBORHOOD_VERSION, build_neighbor_index, cached_candidate_neighbors, candidate_neighborhood, steric_margin,
 )
-from apo_c_site_run import CompleteCandidateTimeout, digest, outside_xray_scope, site_path, writer_lock
+from apo_c_site_run import CompleteCandidateTimeout, complete_stop_epoch, digest, outside_xray_scope, site_path, writer_lock
 from apo_c_target_scope import observed_target_view
 from apo_c_standard_discovery import archive_candidates
 from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
@@ -66,7 +66,7 @@ def online_candidate_deadline(root, *, delivery=False):
         settings = read_json(policy)
         seconds = settings["options"].get("candidate_seconds")
         if seconds is not None:
-            return candidate_deadline(seconds, None if delivery else settings["stop_epoch"])
+            return candidate_deadline(seconds, None if delivery else complete_stop_epoch(root, settings))
     return None
 
 
@@ -938,11 +938,18 @@ def single_receptor_conformer_clearance(case, hb, hs, cb, cs, observation):
     if ordinary_site != whole_site:
         return {"status": "CONFORMER_FOOTPRINT_DIFFERS"}
     copies = assembly_instances(cs, assembly, cs[0], include_water=True)
-    screening = check_assignment(view, cs, copies, assembly, measured, include_projection_evidence=True)
+    # One immutable index for this exact model. Screening and independent
+    # readback each retain their own fits, query cache and occupancy decisions.
+    @lru_cache(maxsize=1)
+    def neighbor_index():
+        return build_neighbor_index(cs, cs[0].num, 3.6)
+
+    screening = check_assignment(view, cs, copies, assembly, measured, include_projection_evidence=True,
+                                 neighbor_index=neighbor_index)
     if screening["status"] != EMPTY:
         return screening
     readback = check_assignment(view, cs, copies, assembly, measured, independent=True,
-                                include_projection_evidence=True)
+                                include_projection_evidence=True, neighbor_index=neighbor_index)
     if difference := complete_readback_difference(screening, readback):
         return {"status": "CONFORMER_READBACK_DIFFERS", "difference": difference}
     contacts = observation["decision"].get("unresolved_nonwater_contacts", ())
@@ -1261,7 +1268,7 @@ def measure_one(args, *, check_deadline=None):
             row=dict(status="TECHNICAL",reason="SOURCE_CHANGED_DURING_MEASUREMENT",system_id=sid,pdb=pdb)
         row.update(complete_binding=binding,source_signature=evidence,complete_attempt=previous+1)
         snapshot = snapshots / f"{previous+1:03d}.json"
-        durable_json(snapshot, row)
+        durable_json(snapshot, row, compact=True)
         publish_attempt(snapshot, result, row)
     return row["status"]
 
@@ -1437,7 +1444,7 @@ def complete_receipt(root,sid,pdb,pins,metadata,cfg,*,check_deadline=None):
                    **({"readback_mismatches": mismatches} if mismatches else {}))
     if check_deadline is not None:
         check_deadline()
-    durable_json(old,receipt)
+    durable_json(old, receipt, compact=True)
     return receipt
 
 

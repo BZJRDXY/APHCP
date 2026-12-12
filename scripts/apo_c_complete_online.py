@@ -12,7 +12,7 @@ from apo_c_complete_discovery import INPUT_FILES, SNAPSHOT_FILES, freeze_complet
 from apo_c_complete_site import verify_complete_inputs
 from apo_c_pilot import now, read_json, sha
 from apo_c_site_fetch import screen_as_ready
-from apo_c_site_run import site_path
+from apo_c_site_run import active_dispatch_time, complete_stop_epoch, site_path
 from apo_c_use_decisions import current_decisions, live_index
 from holo_archive_runtime import durable_json
 
@@ -170,6 +170,14 @@ def complete_online(root, options, *, resume):
         verify_complete_inputs(root)
         if read_json(root/"complete_inputs.json")["online_policy_sha256"]!=sha(settings):
             raise ValueError("online policy changed since candidate freeze")
+    duration = options["wall_seconds"]
+    original_start = registered["stop_epoch"] - duration
+    with active_dispatch_time(settings, duration, original_start, time):
+        live = dict(registered, stop_epoch=complete_stop_epoch(root, registered))
+        return _screen_registered(root, options, live, pause, resume)
+
+
+def _screen_registered(root, options, registered, pause, resume):
     roster=verify_holo_roster(root,options)
     if resume:
         pause.unlink(missing_ok=True)

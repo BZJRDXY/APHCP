@@ -14,7 +14,7 @@ from apo_batch_release import publish_ordinary_availability, require, release, s
 from apo_c_natural_roster import QC
 from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
-from apo_c_site_run import CompleteCandidateTimeout, site_path, writer_lock
+from apo_c_site_run import CompleteCandidateTimeout, complete_stop_epoch, site_path, writer_lock
 from apo_c_standard_discovery import checked_index
 from apo_c_use_decisions import current_decisions, current_index
 from holo_archive_runtime import durable_json
@@ -165,7 +165,7 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
             f"complex dispatch incomplete: {screen['state']}")
     initial = root / 'complete_initial_closeout.json'
     if (initial.is_file() and screen.get('phase') == 'initial'
-            and time() < read_json(root / 'online_policy.json')['stop_epoch']):
+            and time() < complete_stop_epoch(root, read_json(root / 'online_policy.json'))):
         from apo_c_complete_online import supplement_plan
         plan = supplement_plan(root, read_json(initial),
                                {"supplement_candidate_limit": 8, "defer_sparse_homomer": True})
@@ -225,6 +225,18 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
                                                by_site=by_site, files=files))
 
 
+def assembly_directory(root, pool, shared):
+    """Share only exports, in a namespace separate from per-site science."""
+    require(shared in ("0", "1"), "APO_SHARED_ASSEMBLIES must be 0 or 1")
+    if shared == "0":
+        return root.parent / "assembly_assets"
+    parent = Path(pool).resolve(strict=True)
+    target = parent / "assembly_assets"
+    require(parent.is_dir() and target.resolve() == target and not parent.is_relative_to(root.resolve()),
+            "invalid shared assembly pool")
+    return target
+
+
 def batch(root, freeze, name):
     manifest = read_json(freeze)
     roster = freeze.parent / (name + '.json')
@@ -271,6 +283,9 @@ def batch(root, freeze, name):
         opts["target_ccd"] = {"path": path, "sha256": ccd_sha}
     scale = os.getenv("APO_SCALE_CONTRACT", "0")
     require(scale in ("0", "1"), "APO_SCALE_CONTRACT must be 0 or 1")
+    shared = os.getenv("APO_SHARED_ASSEMBLIES", "0")
+    require(shared == "0" or (scale == "1" and share_complete_pool == "1" and gzip == "1"),
+            "shared assemblies require the registered shared pool and gzip scale contract")
     archive, archive_sha = os.getenv("APO_ARCHIVED_CHAIN_INDEX"), os.getenv("APO_ARCHIVED_CHAIN_INDEX_SHA256")
     if archive or archive_sha:
         require(scale == "1" and archive and re.fullmatch("[a-f0-9]{64}", archive_sha or ""),
@@ -279,7 +294,7 @@ def batch(root, freeze, name):
         settings = {
             "complete_measure_bounded_prefix": True,
             "apo_title_reserve": 4,
-            "complete_assembly_cache": str(root.parent / "assembly_assets"),
+            "complete_assembly_cache": str(assembly_directory(root, opts["pool"], shared)),
         }
         opts["ordinary_assembly_cache"] = settings["complete_assembly_cache"]
         opts["sifts_candidate_cache"] = str(root.parent / "sifts_candidate_cache" / sha(freeze))

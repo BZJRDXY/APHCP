@@ -498,7 +498,10 @@ def coordinate_roundoff(actual, expected):
 
 
 def export(path, source, entry, assembly, models, labels, *, complete=False, verify=False, expanded=None,
-           prepared=None, prepared_connections=None, verify_assembly_roundoff=False):
+           prepared=None, prepared_connections=None, verify_assembly_roundoff=False,
+           verify_system_roundoff=False):
+    if verify_system_roundoff and not (verify and expanded and not complete):
+        raise ValueError("system roundoff requires readback of a transformed system")
     if verify_assembly_roundoff and not (complete and verify and expanded):
         raise ValueError('coordinate roundoff check requires verification of an expanded complete Assembly')
     model_ids = {str(m) for m in models}
@@ -576,8 +579,10 @@ def export(path, source, entry, assembly, models, labels, *, complete=False, ver
     for category, selected in categories.items():
         observed = actual if category == ATOM else rows(disk, category)
         if observed != selected:
-            if category == ATOM and verify_assembly_roundoff:
+            if category == ATOM and (verify_assembly_roundoff or verify_system_roundoff):
                 rounding = coordinate_roundoff(observed, selected)
+                if verify_system_roundoff and rounding["coordinate_values_different"] != 1:
+                    raise ValueError("multiple system coordinates differ from the selected source")
             else:
                 raise ValueError('CIF readback differs from the selected source rows (atom IDs, geometry, experimental values or topology)')
     disk_links = read_links(rows(disk, CONN), actual, sorted(model_ids, key=int), expanded=bool(expanded))
