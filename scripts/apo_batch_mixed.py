@@ -283,6 +283,7 @@ def batch(root, freeze, name):
         }
         opts["ordinary_assembly_cache"] = settings["complete_assembly_cache"]
         opts["sifts_candidate_cache"] = str(root.parent / "sifts_candidate_cache" / sha(freeze))
+        settings["sifts_candidate_cache"] = opts["sifts_candidate_cache"]
         if opts.get("gzip_assemblies"):
             settings["gzip_assemblies"] = True
         if archive:

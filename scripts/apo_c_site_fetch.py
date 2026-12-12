@@ -255,9 +255,12 @@ def unresolved_crystal_frame(error):
         return False
     frames = {(Path(frame.filename).name, frame.name)
               for frame in traceback.extract_tb(error.__traceback__)}
-    return {("apo_c_site_guard.py", "build_neighbor_index"),
-            ("apo_c_site_guard.py", "candidate_neighborhood"),
-            ("verify_apo_c_coordinate_screen.py", "real_site")} <= frames
+    if ("verify_apo_c_coordinate_screen.py", "real_site") not in frames:
+        return False
+    guard_calls = {function for filename, function in frames if filename == "apo_c_site_guard.py"}
+    return ("crystal_steric_clearance" in guard_calls or
+            ("build_neighbor_index" in guard_calls and
+             bool({"candidate_neighborhood", "holo_neighborhood"} & guard_calls)))
 
 
 def missing_candidate_original(decision_path, error):

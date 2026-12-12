@@ -389,7 +389,7 @@ def freeze_route(run, case, sequence_if_at_most=None, *, verify_deposited_pair=F
         if receipt['url'].split('?')[0].rsplit('/', 1)[-1].upper() != pdb:
             raise ValueError('SIFTS receipt belongs to another PDB')
     else:
-        raw, receipt = api.uniprot_mappings(run, pdb)
+        raw, receipt = api.holo_uniprot_mappings(run, case)
         mapped = api.relevant_uniprot(case, raw)
         search = {'mappings': mapped, 'sifts_info': receipt, 'searches': []}
     if not mapped and not recover_deposited_site:

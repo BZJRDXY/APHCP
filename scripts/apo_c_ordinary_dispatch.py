@@ -3,7 +3,8 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Timer
+from contextlib import contextmanager
+from threading import Event, Thread, Timer
 import shutil
 import re
 import time
@@ -227,6 +228,60 @@ def closeout(root):
         frozen_utc=now()))
 
 
+@contextmanager
+def dispatch_budget(root, cfg, original_start):
+    """Charge active work only. Reserve the next slice before starting it.
+
+    The dispatch lock serializes readers. A killed worker may lose one prepaid
+    slice, but waiting overnight does not use a new worker's remaining time.
+    Old registrations without checkpoints keep their original time limit.
+    """
+    registration = root / "dispatch_registration.json"
+    path = root / "dispatch_time.json"
+    fingerprint = sha(registration)
+    budget = cfg["dispatch_s"]
+    if path.is_file():
+        saved = read_json(path)
+        if saved["registration_sha256"] != fingerprint:
+            raise ValueError("dispatch time ledger belongs to another registration")
+        used = saved["charged_seconds"]
+        if not 0 <= used <= budget:
+            raise ValueError("invalid active dispatch time ledger")
+    else:
+        used = max(0, time.time() - original_start)
+    if used >= budget:
+        raise TimeoutError("registered ordinary dispatch time exhausted before continuing")
+    start = time.monotonic()
+    stop = Event()
+    errors = []
+
+    def record(reserve):
+        charged = min(budget, used + time.monotonic() - start + reserve)
+        durable_json(path, dict(registration_sha256=fingerprint,
+                                charged_seconds=charged, active=bool(reserve)))
+
+    def checkpoint():
+        while not stop.wait(15):
+            try:
+                record(30)
+            except OSError as error:
+                errors.append(error)
+                durable_json(root / "pause.request.json", {"reason": "time_accounting_failed"})
+                break
+
+    record(30)
+    thread = Thread(target=checkpoint, daemon=True)
+    thread.start()
+    try:
+        yield start - used
+    finally:
+        stop.set()
+        thread.join()
+        record(0)
+    if errors:
+        raise errors[0]
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run",type=Path)
@@ -270,31 +325,33 @@ def main():
                         raise ValueError("ordinary dispatch closeout inputs changed")
                 print(sha(close))
                 return
-        discover(root,cfg,start+cfg["discovery_s"])
-        remaining=start+cfg["dispatch_s"]-time.time()
-        if remaining<=0:
-            raise TimeoutError("registered ordinary dispatch time exhausted before continuing")
-        timer=Timer(remaining,lambda:durable_json(root/"pause.request.json",{"reason":"dispatch_deadline"}))
-        timer.daemon=True
-        timer.start()
-        try:
-            with writer_lock(root/".site-writer.lock"),log_metadata_traffic(root):
-                run_screen(root,cfg["workers"],True,online=True,fetch_workers=cfg["fetch_workers"],
-                    max_attempts=cfg["max_fetch_attempts"],deadline=cfg["fetch_deadline"],
-                    cache_runs=Path(cfg["cache_runs"]),cache_before=cfg["cache_before"],
-                    shared_fetch_root=Path(cfg["shared_fetch_root"]),network_revision_limit=cfg["coordinate_revisions"],
-                    require_use_policy=True,log_worker_metadata=True,
-                    async_delivery=bool(cfg.get("readback_workers")),
-                    delivery_workers=cfg.get("readback_workers", 1),
-                    release_retry_slot=cfg.get("release_retry_slot", False),
-                    resume=(root/"online_policy.json").is_file())
-        finally:
-            timer.cancel()
-        state=read_json(root/"online_status.json")["state"]
-        if state != "screened":
-            raise RuntimeError(f"ordinary dispatch incomplete: {state}; resume with the frozen registration")
-        closeout(root)
-        print(sha(root/"dispatch_closeout.json"))
+        with dispatch_budget(root, cfg, start) as active_start:
+            discover(root, cfg, time.time() + active_start + cfg["discovery_s"] - time.monotonic())
+            remaining = active_start + cfg["dispatch_s"] - time.monotonic()
+            if remaining<=0:
+                raise TimeoutError("registered ordinary dispatch time exhausted before continuing")
+            timer=Timer(remaining,lambda:durable_json(root/"pause.request.json",{"reason":"dispatch_deadline"}))
+            timer.daemon=True
+            timer.start()
+            try:
+                with writer_lock(root/".site-writer.lock"),log_metadata_traffic(root):
+                    run_screen(root,cfg["workers"],True,online=True,fetch_workers=cfg["fetch_workers"],
+                        max_attempts=cfg["max_fetch_attempts"],deadline=cfg["fetch_deadline"],
+                        cache_runs=Path(cfg["cache_runs"]),cache_before=cfg["cache_before"],
+                        shared_fetch_root=Path(cfg["shared_fetch_root"]),network_revision_limit=cfg["coordinate_revisions"],
+                        require_use_policy=True,log_worker_metadata=True,
+                        async_delivery=bool(cfg.get("readback_workers")),
+                        delivery_workers=cfg.get("readback_workers", 1),
+                        release_retry_slot=cfg.get("release_retry_slot", False),
+                        resume=(root/"online_policy.json").is_file())
+            finally:
+                timer.cancel()
+                timer.join()
+            state=read_json(root/"online_status.json")["state"]
+            if state != "screened":
+                raise RuntimeError(f"ordinary dispatch incomplete: {state}; resume with the frozen registration")
+            closeout(root)
+            print(sha(root/"dispatch_closeout.json"))
 
 
 if __name__=="__main__":

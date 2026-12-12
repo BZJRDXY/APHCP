@@ -38,7 +38,7 @@ from apo_c_discovery_routes import (
     DEPOSITED_SITE_MODE, EXACT_SEQUENCE_SITE_MODE, PAIR_MODE, deposited_copy_proof, deposited_site, exact_deposited_pair,
     bind_holo_review, entity_route_basis, fixed_holo_chain_site, holo_role_reviews, routed_entity_proof,
 )
-from apo_c_pilot import now, read_json, sha, write_json
+from apo_c_pilot import now, publish_bytes, read_json, sha, write_json
 from apo_c_triplet_regression import residue_index
 from holo_source_mapping import assembly_instances
 
@@ -664,7 +664,10 @@ def screen_locked(job):
         result = dict(holo=case_id.split(":")[1], system_id=case_id, pdb=pdb, status="TECHNICAL", copies=[],
                       reasons=["MEASUREMENT_ERROR"], error=repr(ex), trace=traceback.format_exc())
     result["input"] = key
-    write_json(out / "screen.json", result)
+    # This is the authoritative current attempt. Compact its JSON before
+    # hashing and publishing it, so old and new readers both use screen.json.
+    payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+    publish_bytes(out / "screen.json", payload.encode("utf8"))
     # A killed worker can leave an unpublished attempt. Only a complete attempt becomes current.
     tmp = location.parent / ("." + pdb + "-" + out.name)
     tmp.symlink_to(os.path.relpath(out, location.parent), target_is_directory=True)

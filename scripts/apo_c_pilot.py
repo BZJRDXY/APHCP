@@ -324,6 +324,21 @@ def uniprot_mappings(run, pdb, *, revision=None, candidate_cache=None):
     return data.get('UniProt', {}), info
 
 
+def holo_uniprot_mappings(run, case):
+    """Reuse only complete positive SIFTS replies within the same freeze and revision."""
+    settings = run / "run.json"
+    config = read_json(settings) if settings.is_file() else {}
+    pdb = case["pdb"]
+    identity = case.get("identity", {})
+    cache = config.get("sifts_candidate_cache")
+    if not cache or not identity.get("revision") or identity.get("pdb_id") != pdb:
+        return uniprot_mappings(run, pdb)
+    # Honour the original per-run response even when a shared cache is later introduced.
+    if (run / "http" / "sifts" / (pdb.lower() + ".json")).is_file():
+        return uniprot_mappings(run, pdb)
+    return uniprot_mappings(run, pdb, revision=identity["revision"], candidate_cache=cache)
+
+
 def relevant_uniprot(case, mappings):
     labels = {x[1] for x in case['identity']['binding_instances']}
     return {acc: {'name': v.get('name'), 'mappings': [m for m in v.get('mappings', [])

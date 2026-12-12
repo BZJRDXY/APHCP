@@ -15,7 +15,7 @@ from apo_c_discovery_routes import composite_source_taxa, organism_id, polymer_s
 from apo_c_pair import atom_pos, ca, exact_construct_containment, get_sequence, reference_positions, revision, sequence_map
 from apo_c_pilot import now, read_json, sha, write_json
 from apo_c_site_run import digest
-from apo_c_triplet_regression import connections_for_target, positive_heavy, residue_index, target_members
+from apo_c_triplet_regression import connections_for_target, contact_candidates, positive_heavy, residue_index, target_members
 from apo_c_target_scope import fixed_target_scope
 from apo_c_union_triage import accessions
 from holo_source_mapping import assembly_instances
@@ -283,11 +283,18 @@ def joint_geometry_constraint(hi, ci, identities, footprint, mapping):
     return compatible
 
 def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_assignments, *,
-                        allow_aligned_register=False, measure_bounded_prefix=False, check_deadline=None):
+                        allow_aligned_register=False, measure_bounded_prefix=False, check_deadline=None,
+                        copies=None):
     hi, identities, _, ligand, _, footprint, _ = holo_data[:7]
-    ci = assembly_instances(cs, assembly, model, include_water=True)
-    candidate_keys = {key: chain_key(cb, cs, label, rows, allow_aligned_register=allow_aligned_register)
-                      for key, (_, label, rows) in ci.items()}
+    ci = copies if copies is not None else assembly_instances(cs, assembly, model, include_water=True)
+    # Within this model every operator image shares its source rows, but not its placement.
+    source_keys = {}
+    candidate_keys = {}
+    for key, (_, label, rows) in ci.items():
+        source = (label, id(rows))
+        if source not in source_keys:
+            source_keys[source] = chain_key(cb, cs, label, rows, allow_aligned_register=allow_aligned_register)
+        candidate_keys[key] = source_keys[source]
     choices = {key: [] for key in identities}
     sequence_mappings = {}
     identity_basis = {}
@@ -295,8 +302,11 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
     options = {"allow_aligned_register": True} if allow_aligned_register else {}
     for hkey, identity in identities.items():
         positions = {n for key, n in footprint if key == hkey}
+        alignments = {}
         for ckey, candidate in candidate_keys.items():
-            mapping,basis = chain_alignment_evidence(identity,candidate,positions,**options)
+            if id(candidate) not in alignments:
+                alignments[id(candidate)] = chain_alignment_evidence(identity, candidate, positions, **options)
+            mapping, basis = alignments[id(candidate)]
             if mapping is not None:
                 sequence_mappings[hkey, ckey] = mapping
                 identity_basis[hkey,ckey]=basis
@@ -320,13 +330,16 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
                 "assignment_gate":"REQUIRED_SIDE_WITH_NO_DEPOSITED_MATCH" if identity_report["unpaired_required_copies"]
                 else "INJECTIVE_ASSIGNMENT_OR_INTERCHAIN_GEOMETRY",**identity_report}
     measured = []
+    # The prefilter only removes distant water/polymer residues. All remaining
+    # distances, alternative states and chain copies are evaluated per assignment.
+    contact_index = contact_candidates(ci, check_deadline) if len(assignments) > 1 else None
     for assignment in assignments:
         if check_deadline is not None:
             check_deadline()
         try:
             row = assignment_evidence(assignment, holo_structure, cs, cb, hi, ci, ligand,
                                       candidate_model_num=model.num, sequence_mappings=sequence_mappings,
-                                      local_probe=True)
+                                      local_probe=True, contact_index=contact_index, footprint=footprint)
         except ValueError as error:
             measured.append({'assignment': assignment, 'measurement_gap': str(error)})
             continue
@@ -393,7 +406,7 @@ def inspect_observation(holo_data, holo_structure, cb, cs, model, assembly, max_
                     geometry = symmetry_geometry(ci)
                 try:
                     proof = symmetry_proof(ci, assignments[candidates[0]], assignments[i], representative, observation,
-                                           geometry=geometry, check_deadline=check_deadline)
+                                           geometry=geometry, check_deadline=check_deadline, require_equivalent=True)
                 except (ValueError, np.linalg.LinAlgError):
                     continue
                 if (representative['site_residues_with_missing_or_different_atoms']

@@ -470,6 +470,7 @@ def release(run, feedback, expected_sha, previous=None):
             close = read_json(run / "dispatch_closeout.json")
             admissions = read_json(run / "holo_admission.json")["sites"]
             routes = read_json(run / "mixed_routes.json") if "mixed_routes.json" in close["files"] else {}
+            reviewed_sites = {row["system_id"] for row in data["records"]}
             ledger = []
             for site in index["sites"]:
                 sid = site["system_id"]
@@ -479,7 +480,7 @@ def release(run, feedback, expected_sha, previous=None):
                 state = (
                     "QUALIFIED_COMPLETE"
                     if site["first"]
-                    else "INDEPENDENT_HOLD"
+                    else withheld_stage(site, reviewed_sites)
                     if site.get("withheld")
                     else admission["status"]
                     if admission["status"] != "READY_FOR_DISCOVERY"
@@ -495,6 +496,9 @@ def release(run, feedback, expected_sha, previous=None):
                     dict(
                         system_id=sid,
                         state=state,
+                        reviewed_independently=sid in reviewed_sites,
+                        withheld_reasons=sorted({x["reason"] for x in site.get("withheld", [])}),
+                        role_confirmed_first=bool(site.get("first") and site.get("holo_ligand_role") == "PASS"),
                         admission=admission["status"],
                         scope_reasons=admission["reasons"],
                         **({"holo_scope_evidence": admission["target_scope_evidence"]}
@@ -606,6 +610,15 @@ def summary(index):
     )
 
 
+def withheld_stage(site, reviewed_sites):
+    """Classify a zero after the base policy and the independent review have both run."""
+    if site["system_id"] in reviewed_sites:
+        return "INDEPENDENT_HOLD"
+    if all(row["status"] == "EXCLUDED" for row in site["withheld"]):
+        return "BASE_POLICY_EXCLUDED"
+    return "BASE_POLICY_HOLD"
+
+
 def site_continuations(discovery, by_site):
     """Retain technical and budget gaps even when a site already has a first Apo."""
     by_reason = {
@@ -653,6 +666,8 @@ def continuation_plan(ledger, dispatch_sha256, ledger_sha256):
         state = site["state"]
         blocked_identity = site["discovery"] in ("REQUIRED_CHAIN_MAPPING_UNRESOLVED", "CHAIN_MAPPING_UNRESOLVED")
         if not actions and state == "QUALIFIED_COMPLETE":
+            continue
+        if state == "BASE_POLICY_EXCLUDED" and not actions:
             continue
         if blocked_identity:
             actions.append("review_chain_identity")

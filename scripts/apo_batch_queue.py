@@ -89,11 +89,29 @@ def free_space(path):
     return shutil.disk_usage(resolved).free
 
 
+def has_window_memory(active):
+    """Allow one more window only with space for peak growth of the current wave."""
+    try:
+        lines = Path("/proc/meminfo").read_text().splitlines()
+        available = next(int(line.split()[1]) * 1024 for line in lines if line.startswith("MemAvailable:"))
+        limit = Path("/sys/fs/cgroup/memory.max")
+        if limit.is_file():
+            value = limit.read_text().strip()
+            if value != "max":
+                current = int(limit.with_name("memory.current").read_text())
+                available = min(available, int(value) - current)
+    except (OSError, ValueError, StopIteration, IndexError):
+        return False
+    return available >= (12 + 30 * (active + 1)) * 1024**3
+
+
 def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0, *, active_windows=1):
-    if not 1 <= active_windows <= 4:
-        raise ValueError("use one to four active windows")
+    if not 1 <= active_windows <= 8:
+        raise ValueError("use one to eight active windows")
     if active_windows > 1 and (binding() is None or metadata_binding() is None):
         raise ValueError("parallel windows require shared CPU and metadata budgets")
+    if active_windows > 4 and os.getenv("APO_SHARE_COMPLETE_POOL") != "1":
+        raise ValueError("expanded dispatch requires shared coordinate slots")
     manifest = read_json(freeze)
     parts = sorted(manifest["files"])
     if not parts or any(not re.fullmatch(r"part_[0-9]{6}\.json", p) for p in parts):
@@ -156,6 +174,15 @@ def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0, *, active_window
                     collect_one_wave()
                 if attempted["started"] >= maximum or (state / "pause.request").exists():
                     break
+                if active_windows > 4:
+                    while pending and not has_window_memory(len(pending)):
+                        collect_one_wave()
+                    if not has_window_memory(len(pending)):
+                        durable_json(state / "memory_pause.json", dict(next_part=part, updated_utc=now()))
+                        attempted["memory_paused"] += 1
+                        break
+                    if (state / "pause.request").exists():
+                        break
                 if reserve_bytes:
                     available = {str(path): free_space(path) for path in (runs, Path(os.environ["APO_POOL"]))}
                     if min(available.values()) < reserve_bytes:
@@ -174,7 +201,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launcher", type=Path)
     parser.add_argument("--max-windows", required=True, type=int)
-    parser.add_argument("--active-windows", type=int, choices=range(1, 5), default=1)
+    parser.add_argument("--active-windows", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--reserve-gib", type=int, default=0,
                         help="pause before a new window if the Run or pool filesystem falls below this reserve")
     args = parser.parse_args()
@@ -185,7 +212,7 @@ def main():
     result = run_queue(args.launcher.resolve(strict=True), freeze, runs, args.max_windows,
                        args.reserve_gib * (1024 ** 3), active_windows=args.active_windows)
     print(json.dumps(result, sort_keys=True))
-    return int(bool(result.get("needs_attention") or result.get("space_paused")))
+    return int(bool(result.get("needs_attention") or result.get("space_paused") or result.get("memory_paused")))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,9 @@ from itertools import product
 from math import isclose
 from time import monotonic, time
 from pathlib import Path
+import errno
+import os
+import tempfile
 
 import gemmi
 import numpy as np
@@ -33,7 +36,7 @@ from apo_c_standard_discovery import archive_candidates
 from apo_c_triplet_regression import ccd_heavy_atoms, positive_heavy, residue_index
 from apo_c_use_decisions import current_decisions, live_index
 from apo_c_assembly_cache import shared_assembly
-from holo_archive_runtime import durable_json
+from holo_archive_runtime import durable_json, sync_path
 from holo_source_mapping import assembly_instances
 
 
@@ -119,7 +122,11 @@ def discover_complete(root, sid, *, sequence_only=False):
     mapping,receipt={},None
     if not sequence_only:
         try:
-            mapping,receipt=uniprot_mappings(root,query_pdb)
+            if run_config.get("sifts_candidate_cache"):
+                from apo_c_pilot import holo_uniprot_mappings
+                mapping, receipt = holo_uniprot_mappings(root, case)
+            else:
+                mapping, receipt = uniprot_mappings(root, query_pdb)
         except (RuntimeError,requests.RequestException) as error:
             # Exact sequence may still complete this search. If it cannot, keep
             # the failed mapping distinct from an evidenced empty result.
@@ -1072,13 +1079,13 @@ def measure(root, sid, pdb, pin, metadata, assignment_budget, assembly_budget, *
     for assembly in assemblies:
         if check_deadline is not None:
             check_deadline()
+        copies = assembly_instances(cs, assembly, cs[0], include_water=True)
         observations = inspect_observation(
-            view, hs, cb, cs, cs[0], assembly, assignment_budget,
+            view, hs, cb, cs, cs[0], assembly, assignment_budget, copies=copies,
             allow_aligned_register=aligned_register,
             measure_bounded_prefix=run_config.get("complete_measure_bounded_prefix", False),
             check_deadline=check_deadline,
         )
-        copies=assembly_instances(cs,assembly,cs[0],include_water=True)
 
         @lru_cache(maxsize=1)
         def assembly_index():
@@ -1188,6 +1195,24 @@ def complete_configuration_digest(root):
 
 
 
+def publish_attempt(snapshot, current, row):
+    """Keep the immutable attempt and atomically point the current name at its bytes."""
+    if snapshot.is_symlink() or not snapshot.is_file():
+        raise ValueError("complete snapshot must be a regular file")
+    with tempfile.TemporaryDirectory(dir=current.parent, prefix=".publish-") as directory:
+        temp = Path(directory) / "screen.json"
+        try:
+            os.link(snapshot, temp)
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                raise
+            durable_json(current, row)
+            return
+        os.replace(temp, current)
+        if os.name == "posix":
+            sync_path(current.parent)
+
+
 def measure_one(args, *, check_deadline=None):
     root,sid,pdb,pin,metadata,assignment_budget,assembly_budget=args
     folder=site_path(root,sid)/"screen"/pdb
@@ -1206,7 +1231,7 @@ def measure_one(args, *, check_deadline=None):
             if last["complete_binding"]!=binding:
                 raise ValueError("complete-site recovery history has different frozen inputs")
             if not result.is_file() or last["complete_attempt"]>read_json(result)["complete_attempt"]:
-                durable_json(result,last)
+                publish_attempt(history[-1], result, last)
         if result.is_file():
             saved=read_json(result)
             if saved["complete_binding"]!=binding:
@@ -1235,8 +1260,9 @@ def measure_one(args, *, check_deadline=None):
         if source_signature(pin)!=evidence:
             row=dict(status="TECHNICAL",reason="SOURCE_CHANGED_DURING_MEASUREMENT",system_id=sid,pdb=pdb)
         row.update(complete_binding=binding,source_signature=evidence,complete_attempt=previous+1)
-        durable_json(snapshots/f"{previous+1:03d}.json",row)
-        durable_json(result,row)
+        snapshot = snapshots / f"{previous+1:03d}.json"
+        durable_json(snapshot, row)
+        publish_attempt(snapshot, result, row)
     return row["status"]
 
 

@@ -51,7 +51,8 @@ def atom_map(rows, operator):
 
 
 def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand, *,
-                        candidate_model_num=None, sequence_mappings=None, local_probe=False):
+                        candidate_model_num=None, sequence_mappings=None, local_probe=False,
+                        contact_index=None, footprint=None):
     holo_points, candidate_points, pocket_holo, pocket_candidate = [], [], [], []
     site_rows, site_atoms, keyed_site = [], [], {}
     ligand_tree = cKDTree(ligand)
@@ -71,6 +72,8 @@ def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand, *,
                 holo_points.append(hp)
                 candidate_points.append(cp)
         for hn, (hauth, hr) in sorted(hres.items()):
+            if footprint is not None and (hkey, hn) not in footprint:
+                continue
             hatoms = positive_heavy(hr, hop)
             if not hatoms or np.min(ligand_tree.query(np.array([a['xyz'] for a in hatoms]))[0]) > 4.0:
                 continue
@@ -112,7 +115,7 @@ def assignment_evidence(assignment, hs, cs, candidate_block, hi, ci, ligand, *,
     projected = ligand @ R + t
     local_projected = ligand @ local_R + local_t if local_probe else None
     contacts = component_contacts(ci, {x[1] for x in assignment}, site_atoms, projected,
-                                  local_projection_points=local_projected)
+                                  local_projection_points=local_projected, contact_index=contact_index)
     return {'assignment': assignment, 'global_ca_count': len(holo_points), 'global_ca_rmsd_A': rmsd,
             'pocket_ca_count': len(pocket_holo), 'local_pocket_ca_rmsd_A': local_rmsd,
             'site_residues': site_rows, 'actual_components': contacts,
@@ -152,7 +155,8 @@ def symmetry_geometry(ci):
     return transforms, grouped, atoms
 
 
-def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, check_deadline=None):
+def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, check_deadline=None,
+                   require_equivalent=False):
     qkey = first[0][0]
     from_key = dict(first)[qkey]
     to_key = dict(second)[qkey]
@@ -165,6 +169,16 @@ def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, chec
     R2, t2 = transforms[to_key]
     G = R2 @ np.linalg.inv(R1)
     g = t2 - G @ t1
+    a, b = result_a['_site_atoms'], result_b['_site_atoms']
+    if set(a) != set(b):
+        raise ValueError('mapped site atom identities differ between assignments')
+    site_error = max((float(np.linalg.norm(G @ a[k] + g - b[k])) for k in a), default=0.0)
+    p, q = result_a['_projected_target'], result_b['_projected_target']
+    target_error = float(np.max(np.linalg.norm(p @ G.T + g - q, axis=1)))
+    # Reject a failed necessary condition before the full-assembly atom comparison.
+    # Diagnostic callers still receive the complete error measurements.
+    if require_equivalent and (site_error >= .001 or target_error >= .001):
+        raise ValueError("site or target does not match under the proposed symmetry")
     instance_map = {}
     max_atom_error, atom_count = 0.0, 0
     for key, (_, label, _) in ci.items():
@@ -197,12 +211,6 @@ def symmetry_proof(ci, first, second, result_a, result_b, *, geometry=None, chec
                 maximum = max(float(np.linalg.norm(G @ x + g - old_b[k])) for k, x in old_a.items())
             max_atom_error = max(max_atom_error, maximum)
             atom_count += len(a_ids)
-    a, b = result_a['_site_atoms'], result_b['_site_atoms']
-    if set(a) != set(b):
-        raise ValueError('mapped site atom identities differ between assignments')
-    site_error = max((float(np.linalg.norm(G @ a[k] + g - b[k])) for k in a), default=0.0)
-    p, q = result_a['_projected_target'], result_b['_projected_target']
-    target_error = float(np.max(np.linalg.norm(p @ G.T + g - q, axis=1)))
     def contact_index(result, transform):
         rows = result['actual_components']['nonwater'] + result['actual_components']['nearby_waters']
         return {(transform.get(x['instance'], x['instance']), x['author_chain'], x['author_seq'], x['component'], x['kind']):

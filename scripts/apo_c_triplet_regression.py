@@ -173,7 +173,38 @@ def deposited_metadata(block):
             'crystal_growth_details': value('_exptl_crystal_grow.pdbx_details')}
 
 
-def component_contacts(instances, selected, site_atoms, projection_points, *, local_projection_points=None):
+def contact_candidates(instances, check_deadline=None):
+    """Build an assembly-local spatial index for the finite contact cutoffs."""
+    coordinates = []
+    owners = []
+    for instance, (operator, _, rows) in instances.items():
+        if check_deadline:
+            check_deadline()
+        for index, (_, residue) in enumerate(rows):
+            if not residue.is_water() and residue.entity_type != gemmi.EntityType.Polymer:
+                continue
+            for atom in residue:
+                if atom.occ <= 0 or atom.element.is_hydrogen:
+                    continue
+                pos = operator.transform.apply(atom.pos)
+                coordinates.append((pos.x, pos.y, pos.z))
+                owners.append((instance, index))
+                # Fall back to the sequential scan for very large assemblies.
+                if len(coordinates) > 1_000_000:
+                    return None
+    if not coordinates:
+        return None
+    tree = cKDTree(coordinates)
+
+    def near(points):
+        # Use a conservative superset and reproduce the exact cutoffs below.
+        return {owners[i] for hits in tree.query_ball_point(points, 6.000001) for i in hits}
+
+    return near
+
+
+def component_contacts(instances, selected, site_atoms, projection_points, *, local_projection_points=None,
+                       contact_index=None):
     if not site_atoms:
         return {'status': 'NO_MAPPED_OBSERVED_SITE_ATOMS', 'nonwater': [], 'nearby_waters': []}
     coords = np.array([x['xyz'] for x in site_atoms])
@@ -181,10 +212,14 @@ def component_contacts(instances, selected, site_atoms, projection_points, *, lo
     target_tree = cKDTree(projection_points) if projection_points is not None else None
     local_tree = cKDTree(local_projection_points) if local_projection_points is not None else None
     nonwater, water = [], []
+    near = contact_index(coords) if contact_index is not None else None
     for instance, (operator, label, residues) in instances.items():
         if instance in selected:
             continue
-        for author, residue in residues:
+        for index, (author, residue) in enumerate(residues):
+            if (near is not None and (instance, index) not in near
+                    and (residue.is_water() or residue.entity_type == gemmi.EntityType.Polymer)):
+                continue
             atoms = positive_heavy(residue, operator)
             if not atoms:
                 continue
