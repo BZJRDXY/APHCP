@@ -13,6 +13,7 @@ from apo_c_complete_online import log_metadata_traffic, metadata_cost
 from apo_c_coordinate_screen import run_screen
 from apo_c_discovery_routes import holo_role_reviews, ordinary_admission, ordinary_route
 from apo_c_pilot import RcsbPageError, now, read_json, sha
+from apo_screen_holds import classify_issue, projection_hold, screen_issues
 from apo_c_site_run import active_dispatch_time, site_name, site_path, writer_lock
 from apo_c_use_decisions import controlled_locator, current_decisions, live_index
 from holo_archive_runtime import durable_json
@@ -193,13 +194,15 @@ def closeout(root):
             raise ValueError("consumer original no longer matches its fingerprint")
         firsts.append(dict(system_id=sid,pdb=pdb,receipt_sha256=digest,
                            original_sha256=original["sha256"], historical_verified_utc=first["historical_verified_utc"]))
-    if {row["system_id"] for row in index["sites"]}!={row["id"] for row in read_json(root/"samples.json")}:
+    samples = {row["id"]: row for row in read_json(root/"samples.json")}
+    if {row["system_id"] for row in index["sites"]} != samples.keys():
         raise ValueError("consumer index does not cover the frozen natural roster")
     by_site={}
     for row in index["sites"]:
         sid=row["system_id"]; local=site_path(root,sid)
         files=sorted((local/"screen").glob("*/screen.json"))
         technical={}
+        classes, holds = {}, {}
         measurements={}
         limited={}
         for path in files:
@@ -207,6 +210,9 @@ def closeout(root):
             measurements[measured["pdb"]]=measured["status"]
             if measured["status"]=="TECHNICAL":
                 technical[measured["pdb"]]=measured["reasons"]
+                classes[measured["pdb"]] = screen_issues(path.parent, measured)
+            if hold := projection_hold(measured, policy, samples[sid].get("identity")):
+                holds[measured["pdb"]] = hold
             if measured.get("observed_conformation_evidence"):
                 limited[measured["pdb"]] = dict(
                     screen_sha256=sha(path), evidence_fields=["observed_conformation_evidence"],
@@ -214,7 +220,11 @@ def closeout(root):
         for path in (local/"deliveries").glob("*.technical.json"):
             row_gap=read_json(path)
             technical[row_gap["pdb"]]=[row_gap["reason"]]
+            pdb = row_gap["pdb"]
+            classes[pdb] = sorted(set(classes.get(pdb, ())) | {classify_issue(row_gap["reason"])})
         by_site[sid]=dict(measurements=measurements,technical=technical,first=row["first"],
+                          **({"technical_classes": classes} if classes else {}),
+                          **({"projection_holds": holds} if holds else {}),
                           limited_evidence=limited)
     durable_json(root/"dispatch_consumer_index.json",index)
     artifacts=["dispatch_registration.json","dispatch_discovery.json","online_policy.json","online_status.json",

@@ -34,6 +34,9 @@ def site_record(outcome, base, qualified, policy, reviewed, flagged):
                   direct_unbound_first=False, technical_relations=outcome.get("technical_relations", 0),
                   continuation=outcome.get("continuation", []), scope_reasons=outcome.get("scope_reasons", []))
     issues = (outcome.get("holo_scope_evidence") or {}).get("issues", [])
+    for key in ("followup_candidates", "unlocatable_copies"):
+        if key in outcome:
+            result[key] = outcome[key]
     missing = [x.get("detail") for x in issues if x["reason"] == "TARGET_MEMBER_HEAVY_ATOMS_UNRESOLVED"]
     if missing and all(isinstance(x, list) and len(x) == 2 and x[1] == ["OXT"] for x in missing):
         result["terminal_only_recorded_gap"] = set(result["scope_reasons"]) == {"TARGET_MEMBER_HEAVY_ATOMS_UNRESOLVED"}
@@ -61,8 +64,14 @@ def site_record(outcome, base, qualified, policy, reviewed, flagged):
 def followup(row):
     """Separate actionable gaps from qualified claims and exclusions in older ledgers."""
     work = set(row["continuation"])
-    if work & {"query_retry_pending", "source_or_readback", "revision_metadata", "query_retry_exhausted"}:
+    if work & {"query_retry_pending", "source_or_readback", "revision_metadata", "query_retry_exhausted", "metadata_timeout"}:
         return "technical"
+    if work & {"assembly_capacity", "source_capacity"}:
+        return "resource_review"
+    if "residue_ambiguity" in work:
+        return "residue_review"
+    if "projection_unlocatable" in work:
+        return "projection_review"
     if "HOLO_ADDITIONAL_POLYMER_SCOPE" in row["withheld_reasons"]:
         return "interface_review"
     if work & {"assignment_budget", "candidate_time_budget"}:

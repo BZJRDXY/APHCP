@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import zlib
+from apo_screen_holds import ACTIONS, annotated_site
 from contextlib import closing
 from pathlib import Path
 
@@ -513,6 +514,7 @@ def release(run, feedback, expected_sha, previous=None):
                         **({"route": routes[sid]["branch"]} if routes else {}),
                         **({'holo_ligand_role':site['holo_ligand_role']} if 'holo_ligand_role' in site else {}),
                         technical_relations=len(by_site["technical"]),
+                        **annotated_site(by_site),
                         **({"candidate_time_budget": by_site["candidate_time_budget"]}
                            if by_site.get("candidate_time_budget") else {}),
                         program_measurements=len(by_site["measurements"]),
@@ -638,8 +640,12 @@ def site_continuations(discovery, by_site):
     slow = set(by_site.get("candidate_time_budget", ()))
     if slow:
         pending.append("candidate_time_budget")
-    if by_site["technical"].keys() - slow:
-        pending.append("source_or_readback")
+    remaining = set()
+    for pdb in by_site["technical"].keys() - slow:
+        remaining.update(by_site.get("technical_classes", {}).get(pdb) or ["source_or_readback"])
+    if any(x["all_unlocatable"] for x in by_site.get("projection_holds", {}).values()):
+        remaining.add("projection_unlocatable")
+    pending.extend(sorted(remaining))
     if by_site.get("assignment_budget_candidates"):
         pending.append("assignment_budget")
     if (discovery.get("candidate_budget_omitted") or discovery.get("budget_omitted")
@@ -651,10 +657,10 @@ def site_continuations(discovery, by_site):
 def continuation_plan(ledger, dispatch_sha256, ledger_sha256):
     """Produce independent, bounded follow-up lanes while preserving released firsts."""
     priority = {
+        **ACTIONS,
         "query_retry_pending": "retry_query",
         "query_retry_exhausted": "retry_query_in_new_budget",
         "revision_metadata": "recover_revision_metadata",
-        "source_or_readback": "recover_source_or_readback",
         "candidate_budget": "continue_candidate_budget",
         "assignment_budget": "continue_chain_assignments",
         "candidate_time_budget": "retry_timed_out_candidates",
@@ -678,6 +684,7 @@ def continuation_plan(ledger, dispatch_sha256, ledger_sha256):
         if actions:
             tasks.append({
                 "system_id": site["system_id"], "actions": actions,
+                **({"followup_candidates": site["followup_candidates"]} if site.get("followup_candidates") else {}),
                 "preserve_released_first": state == "QUALIFIED_COMPLETE",
                 "discovery": site["discovery"], "state": state,
                 **({"timed_out_candidates": site["candidate_time_budget"]}

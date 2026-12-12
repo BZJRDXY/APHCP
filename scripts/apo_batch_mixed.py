@@ -14,6 +14,7 @@ from apo_batch_release import publish_ordinary_availability, require, release, s
 from apo_c_natural_roster import QC
 from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
+from apo_screen_holds import classify_issue
 from apo_c_site_run import CompleteCandidateTimeout, complete_stop_epoch, site_path, writer_lock
 from apo_c_standard_discovery import checked_index
 from apo_c_use_decisions import current_decisions, current_index
@@ -210,7 +211,10 @@ def screen_complex(root, cases, opts, budget, seconds, roles, scopes, binding):
                 issues[pdb] = reason or 'DELIVERY_TECHNICAL'
                 if reason == CompleteCandidateTimeout.reason:
                     slow.append(pdb)
+        classes = {pdb: [classify_issue(reason)] for pdb, reason in issues.items()
+                   if pdb not in slow and pdb not in entry.get("revision_gaps", {})}
         by_site[sid] = dict(technical=issues, measurements=measurements,
+                            **({"technical_classes": classes} if classes else {}),
                             holo_blockers=sorted(blockers), limited_evidence=limited,
                             assignment_budget_candidates=incomplete)
         if slow:
