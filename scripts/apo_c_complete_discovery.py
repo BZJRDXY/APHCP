@@ -77,6 +77,14 @@ def discover_site(root, phase, sid, stop):
             if row["status"]=="TECHNICAL_QUERY_FAILURE":
                 raise requests.RequestException(row.get("reason","query incomplete"))
         except (OSError,RuntimeError,ValueError,requests.RequestException) as error:
+            # An immutable sequence cannot be disambiguated by resending the
+            # same request. Keep this site visible to chain-identity review.
+            if type(error) is ValueError and str(error) == "exact search requires an unambiguous deposited protein sequence":
+                row = dict(status="REQUIRED_CHAIN_MAPPING_UNRESOLVED", entities={},
+                           reason=str(error), sequence_scope_unresolved=True)
+                write(target, row)
+                write(attempt, dict(state=row["status"], utc=now(), reason=str(error), route_sha256=sha(target)))
+                return sid, row
             write(attempt,{"state":"TECHNICAL_QUERY_FAILURE","utc":now(),"reason":str(error)})
         else:
             write(target,row)
@@ -284,6 +292,8 @@ def freeze_complete_online(root,cfg,stop,roster,supplement_sites=()):
             "revision_gaps":{p:unresolved[p] for p in choices if p in unresolved}}
         if row.get("archived_chain_proposals"):
             outcomes[sid]["archived_chain_proposals"] = True
+        if row.get("sequence_scope_unresolved"):
+            outcomes[sid]["sequence_scope_unresolved"] = row["reason"]
         if row.get("sparse_homomer_sequence_proposal"):
             outcomes[sid]["sparse_homomer_sequence_proposal"] = True
         if row.get("sequence_query_errors"):

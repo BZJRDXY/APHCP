@@ -85,7 +85,7 @@ def matching_site_fact(facts, candidate, mapping):
                 and 4 * len(shared) >= 3 * len(site)):
             return {"fact_id": fact["id"], "evidence": fact["evidence"], "shared": len(shared),
                     "known_site": len(footprint), "mapped_site": len(site),
-                    "shared_anchors": sorted(anchors)}
+                    "shared_anchors": [list(anchor) for anchor in sorted(anchors)]}
     return None
 
 

@@ -16,7 +16,9 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import time
+from urllib.parse import urlsplit
 
 import gemmi
 import pyarrow.parquet as pq
@@ -68,6 +70,82 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf8'))
 
 
+_http_local = threading.local()
+_search_url = 'https://search.rcsb.org/rcsbsearch/v2/query'
+
+
+def metadata_get(url, **kwargs):
+    """Reuse transport only. No cookies, global retries or shared session across forks."""
+    if (not os.getenv("APO_METADATA_BUDGET_ROOT") or urlsplit(url).netloc not in
+            {"search.rcsb.org", "data.rcsb.org", "www.ebi.ac.uk", "rest.uniprot.org"}
+            or urlsplit(url).scheme != "https"):
+        return requests.get(url, **kwargs)
+    pid = os.getpid()
+    if getattr(_http_local, "pid", None) != pid:
+        _http_local.session = requests.Session()
+        _http_local.pid = pid
+    session = _http_local.session
+    session.cookies.clear()
+    try:
+        return session.get(url, **kwargs)
+    finally:
+        session.cookies.clear()
+
+
+def _shareable_accession(params):
+    query = json.loads(params["json"])
+    node = query.get("query", {})
+    criteria = node.get("parameters", {})
+    return (node.get("type") == "terminal" and node.get("service") == "text"
+            and criteria.get("attribute") ==
+            "rcsb_polymer_entity_container_identifiers.reference_sequence_identifiers.database_accession"
+            and criteria.get("operator") == "exact_match" and bool(criteria.get("value"))
+            and query.get("return_type") == "polymer_entity"
+            and query.get("request_options", {}).get("paginate") == {"start": 0, "rows": 1000})
+
+
+def _search_once(base, url, params, timeout, accepted, validate, scope):
+    """Use only a complete single-page answer from this registered dispatch."""
+    from apo_c_site_run import writer_lock
+    from holo_archive_runtime import durable_json
+    endpoint = requests.Request('GET', url, params=params).prepare().url
+    key = hashlib.sha256(endpoint.encode()).hexdigest()
+    root = Path(scope).resolve(strict=True)
+    freeze = sha(Path(os.environ['APO_FREEZE']))
+    slot = root / 'search-v1' / freeze / key[:2] / key
+    with writer_lock(slot.with_suffix('.lock')):
+        ref = slot.with_suffix('.json')
+        if ref.is_file():
+            link = read_json(ref)
+            source = Path(link['base'])
+            receipt = source.with_suffix('.json')
+            if not (source.is_absolute() and source.resolve() == source
+                    and source.is_relative_to(root.parent / 'actual')
+                    and 'http' in source.parts and link['key'] == key):
+                raise ValueError('unbound search response reference')
+            # Sealed windows can be archived before another window retries.
+            if receipt.is_file() and source.with_suffix('.gz').is_file():
+                if sha(receipt) != link['receipt_sha256']:
+                    raise ValueError('shared search receipt changed')
+                body, info = _cached_response(source, (200,), validate)
+                if info['url'] != endpoint or not _complete_page(body):
+                    raise ValueError('wrong query or incomplete shared page')
+                evidence = dict(info, shared_query_sha256=key, origin_receipt_sha256=link['receipt_sha256'])
+                publish_bytes(base.with_suffix('.gz'), gzip.compress(body))
+                write_json(base.with_suffix('.json'), evidence)
+                return body, evidence
+        body, info = _cache_get_locked(base, url, params, timeout, accepted, validate)
+        if info['status'] == 200 and info['url'] == endpoint and _complete_page(body):
+            durable_json(ref, dict(base=str(base), key=key, receipt_sha256=sha(base.with_suffix('.json'))))
+        return body, info
+
+
+def _complete_page(body):
+    doc = json.loads(body)
+    count = doc.get('total_count')
+    return type(count) is int and 0 < count <= 1000 and len(doc.get('result_set', [])) == count
+
+
 def cache_get(run, name, url, params=None, timeout=25, accepted=(200, 204), validate=None):
     """Cache successful responses and their request evidence; failures remain explicit."""
     base = run / 'http' / name
@@ -77,6 +155,14 @@ def cache_get(run, name, url, params=None, timeout=25, accepted=(200, 204), vali
     # The response body and receipt are a single transaction shared by workers.
     from apo_c_site_run import writer_lock
     with writer_lock(base.with_suffix('.lock')):
+        scope = os.getenv('APO_METADATA_BUDGET_ROOT')
+        if (scope and os.getenv("APO_FREEZE") and url == _search_url and name.startswith('rcsb/') and name.endswith('_0')
+                and validate is not None and 200 in accepted and params and 'json' in params
+                and base.is_absolute() and base.resolve() == base
+                and base.is_relative_to(Path(scope).parent / 'actual')
+                and not base.with_suffix('.json').exists() and not base.with_suffix('.gz').exists()
+                and _shareable_accession(params)):
+            return _search_once(base, url, params, timeout, accepted, validate, scope)
         return _cache_get_locked(base, url, params, timeout, accepted, validate)
 
 
@@ -100,7 +186,7 @@ def _cache_get_locked(base, url, params, timeout, accepted, validate):
     if meta.exists():
         return _cached_response(base, accepted, validate)
     started, clock = now(), time.monotonic()
-    r = requests.get(url, params=params, timeout=(8, timeout), headers={'User-Agent': 'APHCP-apo-research-pilot/0.1'})
+    r = metadata_get(url, params=params, timeout=(8, timeout), headers={'User-Agent': 'APHCP-apo-research-pilot/0.1'})
     elapsed = time.monotonic() - clock
     if r.status_code not in accepted:
         raise RuntimeError(f'HTTP {r.status_code} for {r.url}: {r.text[:180]}')
