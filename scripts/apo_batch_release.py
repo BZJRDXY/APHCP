@@ -108,6 +108,30 @@ def freeze(source, catalog, target):
         stage.rename(target)
 
 
+def review_reader(policy):
+    """Retain at most the last parsed pair. Recheck bytes and holds on every copy."""
+    previous = None
+    raw = records = None
+
+    def read(path, sel):
+        nonlocal previous, raw, records
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        require(digest == sel["pair_sha256"], "pair receipt changed")
+        key = (path, digest)
+        if previous != key:
+            raw = json.loads(content)
+            records = policy.receipt(raw)["records"]
+            previous = key
+        require(not readback_pending(path, raw)
+                and raw["system_id"] == sel["system_id"] and raw["pdb"] == sel["candidate"],
+                "invalid source receipt")
+        record, = [r for r in records if r["apo_observation"] == sel["copy"]]
+        return record
+
+    return read
+
+
 def sealed(run):
     close = read_json(run / "dispatch_closeout.json")
     require(close["screen"]["state"] == "screened", "incomplete dispatch")
@@ -373,6 +397,7 @@ def release(run, feedback, expected_sha, previous=None):
         positives = []
         seen = set()
         rules = list(doc["decisions"])
+        select_record = review_reader(base)
         for row in data["records"]:
             sel = selector(row)
             key = json.dumps(sel, sort_keys=True)
@@ -390,19 +415,7 @@ def release(run, feedback, expected_sha, previous=None):
                 / "deliveries"
                 / (pdb + ".verified.json")
             )
-            require(sha(path) == sel["pair_sha256"], "pair receipt changed")
-            raw = read_json(path)
-            require(
-                not readback_pending(path, raw)
-                and raw["system_id"] == sid
-                and raw["pdb"] == pdb,
-                "invalid source receipt",
-            )
-            (rec,) = [
-                r
-                for r in base.receipt(raw)["records"]
-                if r["apo_observation"] == sel["copy"]
-            ]
+            rec = select_record(path, sel)
             status = row["verdict"]["status"]
             if status == "credible_structural_empty_site":
                 positives.append(sel)

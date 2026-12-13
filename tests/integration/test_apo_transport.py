@@ -85,3 +85,29 @@ def test_shared_anchors_roundtrip():
     result = matching_site_fact([fact], 'candidate', [dict(author_chain='A', author_seq='123',
         component='GLY', same_residue_component=True, observed_positive_heavy_atoms=1)])
     assert result['shared_anchors'] == [point] and json.loads(json.dumps(result)) == result
+
+
+def test_pair_cache_rechecks_hash_identity_and_late_hold(tmp_path):
+    from apo_batch_release import review_reader
+    calls = []
+    def record(raw):
+        calls.append(raw)
+        return raw
+    read = review_reader(SimpleNamespace(receipt=record))
+    path = tmp_path / '1ABC.verified.json'
+    path.write_text(json.dumps(dict(system_id='s', pdb='1ABC', screen_sha256='fixed',
+                                   records=[dict(apo_observation=i) for i in (1, 2)])))
+    sel = dict(system_id='s', candidate='1ABC', pair_sha256=api.sha(path), copy=1)
+    assert read(path, sel)['apo_observation'] == 1
+    assert read(path, dict(sel, copy=2))['apo_observation'] == 2
+    assert len(calls) == 1
+    with pytest.raises(ValueError):
+        read(path, dict(sel, copy=3))
+    with pytest.raises(ValueError, match='invalid source'):
+        read(path, dict(sel, system_id='x'))
+    (tmp_path / '1ABC.technical.json').write_text('{"screen_sha256":"fixed"}')
+    with pytest.raises(ValueError, match='invalid source'):
+        read(path, sel)
+    path.write_bytes(path.read_bytes() + b' ')
+    with pytest.raises(ValueError, match='receipt changed'):
+        read(path, sel)
