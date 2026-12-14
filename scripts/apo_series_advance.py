@@ -4,9 +4,11 @@ The runner only accepts an already established acceptance chain. Commands are
 fixed by the plan digest and executed directly, never via a shell.
 """
 import argparse
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -14,6 +16,31 @@ from apo_c_pilot import sha
 from apo_c_site_run import writer_lock
 from apo_series_reconcile import segment_summary, require, checked
 from holo_archive_runtime import durable_json
+
+
+def prepare_stage_paths(root, folder, release_pin):
+    """Provision missing local dependencies without redirecting an existing binding."""
+    require(folder.resolve(strict=True) == folder, "redirected segment")
+    release = root / "release"
+    manifest = checked(release / "pinned_release.json", release_pin)
+    filename = "archived_chains.sqlite3"
+    index = release / filename
+    expected = manifest["files"][filename]
+    require(sha(index) == expected, "chain index fingerprint differs")
+    with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "invalid chain index")
+        db.execute("SELECT pdb, entity, sequence_hash FROM sequence_chain LIMIT 0")
+        db.execute("SELECT pdb, entity, accession FROM accession_chain LIMIT 0")
+    alias = folder / "release"
+    if not os.path.lexists(alias):
+        alias.symlink_to(release, target_is_directory=True)
+    require(alias.resolve(strict=True) == release.resolve(strict=True)
+            and sha(alias / filename) == expected, "wrong stage release")
+    for name in ("cpu-slots", "metadata-slots"):
+        slots = folder / name
+        require(slots.resolve() == slots, "redirected worker directory")
+        slots.mkdir(mode=0o700, exist_ok=True)
+        require(os.access(slots, os.W_OK | os.X_OK), "worker directory inaccessible")
 
 
 def run_stage(root, spec, name, expected, lock, previous):
@@ -82,6 +109,8 @@ def advance(root, plan, digest):
                 if not target.is_file():
                     require(not approved.exists(), "accepted segment lost evidence")
                     validate_inputs()
+                    if "release" in config and operation in ("production", "quality"):
+                        prepare_stage_paths(root, folder, config["release"])
                     run_stage(root, spec, operation, digest, lease, previous)
                     validate_inputs()
                     require(target.is_file(), "stage output missing")

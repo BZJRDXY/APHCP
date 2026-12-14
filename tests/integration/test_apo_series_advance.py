@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -131,3 +132,33 @@ class ChainTest(unittest.TestCase):
         emit(permit, dict(json.loads(permit.read_bytes()), acceptance_sha="0" * 64))
         with self.assertRaises(ValueError):
             self.run_chain()
+
+    def register_release(self):
+        self.prepare_dispatch()
+        release = self.root / "release"
+        release.mkdir()
+        index = release / "archived_chains.sqlite3"
+        db = sqlite3.connect(index)
+        db.execute("CREATE TABLE sequence_chain(pdb, entity, sequence_hash)")
+        db.execute("CREATE TABLE accession_chain(pdb, entity, accession)")
+        db.close()
+        plan = json.loads(self.plan.read_bytes())
+        plan["release"] = emit(release / "pinned_release.json", {"files": {index.name: sha(index)}})
+        self.pin = emit(self.plan, plan)
+        return index
+
+    @unittest.skipIf(sys.platform == "win32", "production directory symlinks use Linux")
+    def test_provision_both_segments(self):
+        index = self.register_release()
+        self.assertEqual(self.run_chain()["state"], "ACCEPTED")
+        for folder in (self.root / "segments").iterdir():
+            self.assertTrue((folder / "release" / index.name).samefile(index))
+            for name in ("cpu-slots", "metadata-slots"):
+                self.assertTrue((folder / name).is_dir())
+
+    def test_wrong_index_blocks_compute(self):
+        index = self.register_release()
+        index.write_bytes(b"wrong revision")
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            self.run_chain()
+        self.assertFalse((self.root / "segments/segment_01/compute_done.json").exists())
