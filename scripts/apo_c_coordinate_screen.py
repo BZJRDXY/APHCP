@@ -611,6 +611,54 @@ def examine(root, system_id, pdb, entities, source, metadata, prefilter_domain, 
     return result
 
 
+def _retry_assembly(parent_pid, job, destination, limit):
+    from apo_c_site_fetch import exit_with_controller
+
+    exit_with_controller(parent_pid)
+    result = examine(*job[:7], destination, max_assembly_instances=limit)
+    durable_json(destination / "retry.json", result)
+
+
+def retry_capacity(job, prior, folder, attempts, seconds):
+    """One bounded retry. Only the parent publishes a complete measurement."""
+    import multiprocessing
+    from apo_screen_holds import screen_issues
+
+    if (not seconds or prior["status"] != "TECHNICAL" or prior.get("copies")
+            or screen_issues(folder, prior) != ["assembly_capacity"]):
+        return prior, folder
+    limit = 256
+    if len(job) > 7 and job[7] != 128:
+        return prior, folder
+    destination = Path(tempfile.mkdtemp(prefix="capacity-", dir=attempts))
+    durable_json(folder / "initial_capacity.json", prior)
+    worker = multiprocessing.get_context("spawn").Process(
+        target=_retry_assembly, args=(os.getpid(), job, destination, limit))
+    worker.start()
+    try:
+        worker.join(seconds)
+        if worker.is_alive():
+            return dict(prior, capacity_retry="TIMEOUT"), folder
+        if worker.exitcode:
+            return dict(prior, capacity_retry="WORKER_ERROR"), folder
+        result = read_json(destination / "retry.json")
+        if (result["system_id"], result["pdb"]) != tuple(job[1:3]):
+            raise ValueError("capacity retry returned a different candidate")
+        result["capacity_retry"] = "MEASURED"
+        result["capacity_limit"] = limit
+        result["initial_capacity_attempt"] = folder.name
+        result["initial_capacity_sha256"] = sha(folder / "initial_capacity.json")
+        return result, destination
+    finally:
+        if worker.is_alive():
+            worker.terminate()
+            worker.join(2)
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+        worker.close()
+
+
 def screen(job):
     root, case_id, pdb = job[:3]
     # A surviving worker from an interrupted controller may still finish this exact pair.
@@ -636,6 +684,11 @@ def screen_locked(job):
                source_sha256=fixed[1] if fixed else None, entities=sorted(entities), prefilter=prefilter)
     if assembly_budget:
         key["max_assembly_instances"] = assembly_budget[0]
+    retry_seconds = int(os.getenv("APO_ASSEMBLY_RETRY_SECONDS", "0"))
+    if not 0 <= retry_seconds <= 600:
+        raise ValueError("invalid assembly retry duration")
+    if retry_seconds:
+        key["assembly_retry_seconds"] = retry_seconds
     if source.get("origin") == "holo_scope_deferred":
         key["holo_scope_blockers"] = source["holo_scope_blockers"]
     if location.is_symlink():
@@ -643,6 +696,8 @@ def screen_locked(job):
         if prior["system_id"] != case_id or prior["pdb"] != pdb:
             raise ValueError(f"cached result does not belong to {case_id} {pdb}")
         previous = prior["input"]
+        if previous.get("assembly_retry_seconds", 0) != retry_seconds:
+            raise ValueError("assembly retry settings changed")
         if any(previous[k] != v for k, v in key.items() if k != "source_sha256"):
             raise ValueError(f"pinned input changed for {case_id} {pdb}")
         if previous["source_sha256"] and previous["source_sha256"] != key["source_sha256"]:
@@ -663,6 +718,8 @@ def screen_locked(job):
     except Exception as ex:
         result = dict(holo=case_id.split(":")[1], system_id=case_id, pdb=pdb, status="TECHNICAL", copies=[],
                       reasons=["MEASUREMENT_ERROR"], error=repr(ex), trace=traceback.format_exc())
+    if retry_seconds:
+        result, out = retry_capacity(job, result, out, attempts, retry_seconds)
     result["input"] = key
     # This is the authoritative current attempt. Compact its JSON before
     # hashing and publishing it, so old and new readers both use screen.json.

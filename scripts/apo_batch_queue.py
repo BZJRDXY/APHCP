@@ -183,6 +183,12 @@ def run_queue(launcher, freeze, runs, maximum, reserve_bytes=0, *, active_window
                        active_windows=active_windows,
                        policy_sha256=sha(Path(os.environ["APO_POLICY"])),
                        environment={k: os.getenv(k) for k in env_names})
+        if os.getenv("APO_REVIEW_SPATIAL_INDEX", "0") != "0":
+            options["environment"]["APO_REVIEW_SPATIAL_INDEX"] = os.environ["APO_REVIEW_SPATIAL_INDEX"]
+        if os.getenv("APO_REVIEW_BUNDLE_SHA256"):
+            options["environment"]["APO_REVIEW_BUNDLE_SHA256"] = os.environ["APO_REVIEW_BUNDLE_SHA256"]
+        if os.getenv("APO_ASSEMBLY_RETRY_SECONDS", "0") != "0":
+            options["environment"]["APO_ASSEMBLY_RETRY_SECONDS"] = os.environ["APO_ASSEMBLY_RETRY_SECONDS"]
         if qualification_plan is not None:
             (state / "scope").mkdir(exist_ok=True)
             plan = qualification_plan.resolve(strict=True)

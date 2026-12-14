@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from fractions import Fraction
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -89,6 +90,23 @@ def select_first_run_budget(ranked, metadata_order, per_source, max_unique):
     return select_fused_budget(ranked, quota)
 
 
+@lru_cache(maxsize=1)
+def _fixed_assembly(path, digest, pdb, expected_revision, assembly, models, altloc_scope):
+    """Cache one immutable input per worker. Reconstruct every ligand site separately."""
+    block = gemmi.cif.read(str(path)).sole_block()
+    revision, first_date = apo_c_pair.revision(block, pdb)
+    if revision != expected_revision:
+        raise ValueError('Holo source revision changed')
+    structure = gemmi.make_structure_from_block(block)
+    if not structure or structure[0].num not in models:
+        raise ValueError('first deposited model is not within the requested model scope')
+    instances = holo_source_mapping.assembly_instances(
+        structure, assembly, structure[0], include_water=True)
+    if sha(path) != digest:
+        raise ValueError('Holo source changed during assembly')
+    return block, revision, first_date, structure, instances
+
+
 def prepare_holo(case):
     identity = case['identity']
     if len(identity['binding_instances']) != 1:
@@ -97,15 +115,9 @@ def prepare_holo(case):
     path = Path(case['source_uri'])
     if sha(path) != identity['source_sha256']:
         raise ValueError('Holo source hash changed')
-    block = gemmi.cif.read(str(path)).sole_block()
-    revision, first_date = apo_c_pair.revision(block, case['pdb'])
-    if revision != identity['revision']:
-        raise ValueError('Holo source revision changed')
-    structure = gemmi.make_structure_from_block(block)
-    if not structure or structure[0].num not in identity['model_scope']:
-        raise ValueError('first deposited model is not within the requested model scope')
-    instances = holo_source_mapping.assembly_instances(
-        structure, str(identity['assembly']), structure[0], include_water=True)
+    block, revision, first_date, structure, instances = _fixed_assembly(
+        path, identity['source_sha256'], case['pdb'], identity['revision'],
+        str(identity['assembly']), tuple(identity['model_scope']), identity.get('altloc_scope'))
     key = identity['binding_instances'][0][0]
     operator, label, rows = instances[key]
     residues = apo_c_triplet_regression.residue_index(rows)

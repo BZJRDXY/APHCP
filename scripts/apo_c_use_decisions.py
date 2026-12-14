@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -68,6 +69,24 @@ def apo_key(pdb, original, observation):
 
 def independent_observation_key(system_id, candidate, observation, pair_sha256):
     return system_id, candidate, json.dumps(observation, sort_keys=True, separators=(",", ":")), pair_sha256
+
+
+def ambiguous_preparation(experiment, target_members):
+    """An absence clause in a multi-stage protocol cannot establish direct use."""
+    text = " ".join(str(value or "") for value in
+                    (experiment.get("title"), *(experiment.get("growth_details") or ())))
+    if re.search(r"\b(?:presence and absence|absence and presence|with and without|without and with)\b",
+                 text, re.I):
+        return True
+    if not re.search(r"\b(?:without|absence of|no added|free of|devoid of)\b", text, re.I):
+        return False
+    if re.search(r"\b(?:then|subsequently|followed by|soaked|washed|transferred|exchanged)\b", text, re.I):
+        return True
+    for member in target_members:
+        code = str(member[-1])
+        if code and len(re.findall(r"(?<!\w)" + re.escape(code) + r"(?!\w)", text, re.I)) > 1:
+            return True
+    return False
 
 
 def valid_sha256(checksum):
@@ -280,6 +299,8 @@ class UseDecisions:
             elif (experiment.get("status") != "EXPLICIT_UNBOUND" or not experiment.get("evidence")
                   or experiment.get("preparation_conflicts_or_unresolved_additions")):
                 direct = dict(direct, status="NOT_ESTABLISHED", reason="NO_EXPLICIT_UNBOUND_EVIDENCE")
+            elif ambiguous_preparation(experiment, record["holo_identity"]["target_residue_instances"]):
+                direct = dict(direct, status="NOT_ESTABLISHED", reason="MULTIPLE_PREPARATION_CONDITIONS")
         return dict(record, target_projection=projection, empty_site_use=self.with_projection(decision, projection),
                     direct_unbound_use=direct)
 
@@ -445,7 +466,7 @@ def live_index(root, *, require_independent=False):
 
 
 
-def current_index(root, decisions, *, require_independent=False, direct_unbound=False):
+def current_index(root, decisions, *, require_independent=False, direct_unbound=False, review=None):
     """Rebuild at the explicitly supplied version. Normal use resolves live_index first."""
     sites = {sid: {"system_id": sid, "first": None, "qualified_pairs": 0, "qualified_copies": 0,
                    **({'holo_ligand_role': data['holo_ligand_role']} if 'holo_ligand_role' in data else {})}
@@ -467,6 +488,17 @@ def current_index(root, decisions, *, require_independent=False, direct_unbound=
                 row.setdefault("withheld", []).append({
                     "pdb": raw["pdb"], "observation": record["apo_observation"], **decision})
         eligible = receipt["records"]
+        if review is not None:
+            retained = []
+            for observation in eligible:
+                if review.restricted(observation):
+                    row.setdefault("withheld", []).append({
+                        "pdb": raw["pdb"], "observation": observation["apo_observation"],
+                        "status": "HOLD_ADDITIONAL_REVIEW", "reason": "UNRESOLVED_SCOPE",
+                        "evidence_version": review.digest})
+                else:
+                    retained.append(observation)
+            eligible = retained
         if direct_unbound:
             eligible = [r for r in eligible if r["direct_unbound_use"]["status"] == "ELIGIBLE"]
         if not eligible:
@@ -483,6 +515,9 @@ def current_index(root, decisions, *, require_independent=False, direct_unbound=
              "sites": list(sites.values())}
     if direct_unbound:
         index["use"] = "DIRECT_UNBOUND"
+    if review is not None:
+        review.validate()
+        index["additional_review_sha256"] = review.digest
     if require_independent:
         index["independent_qualification"] = {"required": True, "evidence_version": decisions.independent_version,
                                                "review_sha256": decisions.independent_evidence_sha256}
@@ -523,7 +558,7 @@ def _controlled_record(raw, observation, decisions, source):
     return record
 
 
-def controlled_locator(root, selection, decisions, *, require_independent=False, direct_unbound=False):
+def controlled_locator(root, selection, decisions, *, require_independent=False, direct_unbound=False, review=None):
     """Revalidate the retained MFD selection before opening any derived input."""
     root, decisions = current_consumer(root, decisions)
     parts = selection["system_id"].split(":")
@@ -540,6 +575,10 @@ def controlled_locator(root, selection, decisions, *, require_independent=False,
         raise ValueError("retained MFD receipt belongs to another observation")
     if direct_unbound and record["direct_unbound_use"]["status"] != "ELIGIBLE":
         raise ValueError("DIRECT_UNBOUND: " + record["direct_unbound_use"]["reason"])
+    if review is not None:
+        if review.restricted(record):
+            raise ValueError("HOLD_ADDITIONAL_REVIEW")
+        review.validate()
     return require_independent_approval(record, decisions, content) if require_independent else record
 
 

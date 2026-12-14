@@ -85,6 +85,44 @@ def legacy_qualification(sources, path, namespace):
     exec(compile(code, path, "exec"), namespace)
 
 
+def assembly_neighbors(coordinates):
+    """Cache one live assembly per reviewer, keeping the scorer's traversal order."""
+    current = None
+    rows = []
+    owner = []
+    tree = None
+
+    def nearby(assembly, probes):
+        nonlocal current, rows, owner, tree
+        if current is not assembly:
+            points = []
+            new_rows = []
+            new_owner = []
+            for instance, (op, residues) in assembly.items():
+                for auth, residue in residues:
+                    if residue.is_water():
+                        continue
+                    atoms = coordinates(op, residue)
+                    if atoms:
+                        points.extend(atom[1] for atom in atoms)
+                        new_owner.extend([len(new_rows)] * len(atoms))
+                        new_rows.append((instance, op, auth, residue))
+            if not points or not np.isfinite(points).all():
+                return assembly.items()
+            tree = cKDTree(np.asarray(points))
+            current, rows, owner = assembly, new_rows, new_owner
+        # The original loop still computes exact distances and applies its 2.5 A cutoff.
+        indices = tree.query_ball_point(probes, 2.500001)
+        selected = sorted({owner[i] for group in indices for i in group})
+        hits = {}
+        for pos in selected:
+            instance, op, auth, residue = rows[pos]
+            hits.setdefault(instance, (op, []))[1].append((auth, residue))
+        return hits.items()
+
+    return nearby
+
+
 def load_scorer(scorer_path, expected):
     entry = "full1471_20261203_v1/score_released_batch1471.py"
     require(scorer_path.name == Path(entry).name and expected == SCORER_FILES[entry],
@@ -117,6 +155,14 @@ def load_scorer(scorer_path, expected):
     risk = definitions(sources[followup], followup, {"risk_and_fit"})["risk_and_fit"]
     # Its function-local import would bypass the fingerprinted, patched module.
     risk.body = [line for line in risk.body if not isinstance(line, ast.ImportFrom)]
+    if os.getenv("APO_REVIEW_SPATIAL_INDEX", "0") == "1":
+        loops = [node for node in ast.walk(risk)
+                 if isinstance(node, ast.For) and ast.unparse(node.iter) == "au.items()"]
+        require(len(loops) == 1, "review assembly loop differs")
+        namespace["_assembly_neighbors"] = assembly_neighbors(namespace["res_coords"])
+        query = ast.parse("_assembly_neighbors(au, xyz)", mode="eval").body
+        loops[0].iter = ast.copy_location(query, loops[0].iter)
+        ast.fix_missing_locations(risk)
     exec(compile(ast.Module(body=[risk], type_ignores=[]), followup, "exec"), namespace)
     namespace["qual"] = namespace["qualification"]
     return namespace

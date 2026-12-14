@@ -210,6 +210,12 @@ def initialize(root, samples, meta, sources, prefilter):
         frozen['code_sha256']['apo_c_screen_evidence'] = sha(Path(__file__).with_name('apo_c_screen_evidence.py'))
     if use_decisions := read_json(root / 'run.json').get('use_decisions'):
         frozen['use_decisions'] = use_decisions
+    retry = int(os.getenv("APO_ASSEMBLY_RETRY_SECONDS", "0"))
+    if not 0 <= retry <= 600:
+        raise ValueError("invalid assembly retry duration")
+    if retry:
+        frozen["assembly_retry_seconds"] = retry
+        frozen["code_sha256"]["apo_screen_holds"] = sha(Path(__file__).with_name("apo_screen_holds.py"))
     record = root / 'site_inputs.json'
     if record.exists():
         if read_json(record) != frozen:

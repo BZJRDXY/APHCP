@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-from apo_batch_release import publish_ordinary_availability, require, release, sealed
+from apo_batch_release import bundled_ordinary_scorer, publish_ordinary_availability, require, release, sealed
 from apo_c_natural_roster import QC
 from apo_c_observed_admission import load_reviews, observed_blockers
 from apo_c_pilot import open_catalog, read_json, sha
@@ -320,6 +320,14 @@ def batch(root, freeze, name):
     require(register_review in ("0", "1"), "invalid deposited residue review mode")
     if register_review == "1":
         opts["review_deposited_register"] = True
+    spatial_index = os.getenv("APO_REVIEW_SPATIAL_INDEX", "0")
+    require(spatial_index in ("0", "1"), "invalid spatial review mode")
+    if spatial_index == "1":
+        opts["review_spatial_index"] = True
+    retry = int(os.getenv("APO_ASSEMBLY_RETRY_SECONDS", "0"))
+    require(0 <= retry <= 600, "assembly retry must be between 0 and 600 seconds")
+    if retry:
+        opts["assembly_retry_seconds"] = retry
     prefetch = os.getenv("APO_ORDINARY_PREFETCH", "0")
     require(prefetch in ("0", "1"), "invalid ordinary prefetch mode")
     if prefetch == "1":
@@ -343,6 +351,9 @@ def batch(root, freeze, name):
             and 1 <= opts['workers'] <= 32 and 1 <= opts['candidate_seconds'] <= opts['wall'],
             'invalid resource budget')
     require(sha(Path(opts['scorer'])) == opts['scorer_sha'], 'scorer fingerprint differs')
+    if bundle := os.getenv("APO_REVIEW_BUNDLE_SHA256"):
+        bundled_ordinary_scorer(Path(opts["scorer"]))
+        opts["review_bundle_sha256"] = bundle
     policy = read_json(Path(opts['policy']))
     fixed(root / 'use_decisions.json', policy)
     binding = {'version':policy['version'],'sha256':sha(root / 'use_decisions.json')}
@@ -425,6 +436,9 @@ def batch(root, freeze, name):
     else:
         for key, cohort in groups.items():
             run_branch(key, cohort)
+    if opts.get("review_bundle_sha256") and groups.get("ordinary"):
+        require(read_json(root / "ordinary/independent.json").get("review_bundle_sha256")
+                == opts["review_bundle_sha256"], "independent review used a different bundle")
     return combine(root, routes, opts['scorer_sha'])
 
 

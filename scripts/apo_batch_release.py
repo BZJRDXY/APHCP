@@ -156,8 +156,27 @@ def selector(row):
 _ORDINARY_SCORER = None
 
 
+def bundled_ordinary_scorer(scorer_file):
+    binding = os.getenv("APO_REVIEW_BUNDLE_SHA256")
+    if not binding:
+        return scorer_file
+    root = scorer_file.resolve(strict=True).parent.parent
+    manifest = root / "review_bundle.json"
+    require(sha(manifest) == binding, "review bundle manifest changed")
+    entries = read_json(manifest)
+    needed = {"ordinary.py", "training_fixed_review_v2.py", "independent_fixed_scope_v1.py",
+              "review_delivered_observation.py", "full1471_20261203_v1/fixed_revision_scope_patch.py",
+              scorer_file.resolve().relative_to(root).as_posix()}
+    require(needed <= set(entries), "incomplete independent review bundle")
+    for name, digest in entries.items():
+        path = (root / name).resolve(strict=True)
+        require(path.is_relative_to(root) and sha(path) == digest, "review module changed")
+    return root / "ordinary.py"
+
+
 def load_ordinary_scorer(scorer_file, expected_sha):
     require(sha(scorer_file) == expected_sha, "independent scorer fingerprint differs")
+    scorer_file = bundled_ordinary_scorer(scorer_file)
     parent = str(scorer_file.resolve().parent)
     if parent not in sys.path:
         sys.path.insert(0, parent)
@@ -232,6 +251,8 @@ def ordinary_cache_key(jobs, scorer_sha, policy_binding, release_sha):
     datum = dict(scorer_sha256=scorer_sha, release_sha256=release_sha,
                  deposited_register=os.getenv("APO_REVIEW_DEPOSITED_REGISTER", "0"),
                  policy=policy_binding, selectors=[job[3] for job in jobs])
+    if bundle := os.getenv("APO_REVIEW_BUNDLE_SHA256"):
+        datum["review_bundle"] = bundle
     return hashlib.sha256(json.dumps(datum, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -308,6 +329,7 @@ def prefetch_review(run, scorer_file, expected_sha, workers):
 
 def review(run, scorer_file, expected_sha, destination):
     started = time.monotonic()
+    bundled_ordinary_scorer(scorer_file)
     workers = int(os.getenv("APO_ORDINARY_REVIEW_WORKERS", "1"))
     require(1 <= workers <= 16, "invalid ordinary review process budget")
     samples, sites = sealed(run)
@@ -350,6 +372,9 @@ def review(run, scorer_file, expected_sha, destination):
         scorer_sha256=expected_sha,
         records=results,
     )
+    if bundle := os.getenv("APO_REVIEW_BUNDLE_SHA256"):
+        bundled_ordinary_scorer(scorer_file)
+        receipt["review_bundle_sha256"] = bundle
     # Independent numerical libraries return NumPy scalars.
     receipt = json.loads(
         json.dumps(receipt, default=lambda v: v.item(), allow_nan=False)
@@ -579,17 +604,25 @@ def publish_ordinary_availability(run, feedback):
     durable_json(run / "ordinary_available.json", {"files": bound})
 
 
-def consume_available(run, selection=None, *, direct_unbound=False):
+def consume_available(run, selection=None, *, direct_unbound=False, review_sha256=None):
     """Prefer the current complete release, otherwise open only the qualified ordinary lane."""
     final = run / "current_consumption.json"
     availability = run / "ordinary_available.json"
 
     def consume(root):
+        review = None
+        if review_sha256 is not None:
+            from apo_supplemental_review import AdditionalReview
+            if root != run:
+                raise ValueError("supplemental review requires a sealed window")
+            review = AdditionalReview(root, review_sha256)
         view, policy = current_consumer(root)
         require(bool(policy.independent_version), "no independent release is registered")
         if selection is not None:
-            return controlled_locator(root, selection, policy, require_independent=True, direct_unbound=direct_unbound)
-        return current_index(view, policy, require_independent=True, direct_unbound=direct_unbound)
+            return controlled_locator(root, selection, policy, require_independent=True,
+                                      direct_unbound=direct_unbound, review=review)
+        return current_index(view, policy, require_independent=True,
+                             direct_unbound=direct_unbound, review=review)
 
     if os.path.lexists(final):
         return {"state": "SEALED", "result": consume(run)}
@@ -767,9 +800,11 @@ def main():
     av.add_argument("run", type=Path)
     av.add_argument("--locator", type=Path)
     av.add_argument("--direct-unbound", action="store_true")
+    av.add_argument("--review-sha256", help="pin accepted.json and enforce supplemental review restrictions")
     x = commands.add_parser("consume")
     x.add_argument("run", type=Path)
     x.add_argument("--direct-unbound", action="store_true")
+    x.add_argument("--review-sha256", help="pin accepted.json and enforce supplemental review restrictions")
     locators = x.add_mutually_exclusive_group()
     locators.add_argument("--locator", type=Path)
     locators.add_argument("--conformation-locator", type=Path)
@@ -818,7 +853,14 @@ def main():
     elif a.mode == "release":
         result = release(run, a.review, a.review_sha256, a.previous_pointer)
     elif a.mode == "consume-available":
-        result = consume_available(run, read_json(a.locator) if a.locator else None, direct_unbound=a.direct_unbound)
+        result = consume_available(run, read_json(a.locator) if a.locator else None,
+                                   direct_unbound=a.direct_unbound, review_sha256=a.review_sha256)
+    elif a.review_sha256 is not None:
+        require(not a.conformation_locator, "conformation locator does not establish supplemental clearance")
+        result = consume_available(run, read_json(a.locator) if a.locator else None,
+                                   direct_unbound=a.direct_unbound, review_sha256=a.review_sha256)
+        require(result["state"] == "SEALED", "reviewed window unavailable")
+        result = result["result"]
     else:
         view, policy = current_consumer(run)
         require(
