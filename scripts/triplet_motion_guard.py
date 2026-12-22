@@ -128,7 +128,7 @@ def distance_effects(x, y, before, after, groups=None):
     if groups and len(groups)>1:
         for member, idx in groups.items():
             effect = distance_interval(a[:,idx].min(axis=1),b[:,idx].min(axis=1))
-            if effect and (not whole or effect["direction"]!=whole["direction"]):
+            if effect and (effect.get("boundary") or not whole or effect["direction"]!=whole["direction"]):
                 effects.append(dict(member=member,**effect))
     return whole,effects
 
@@ -180,9 +180,12 @@ def rotamer(left, right, before, after, prior=None, groups=None):
     boundary = []
     if abs(info["anchor_rmsd"]-.35)<=POSITION_EPS:
         boundary.append("local_backbone")
-    if any(z is not None and abs(abs(z)-60)<=ANGLE_EPS for z in informative):
+    chi_boundary = [i+1 for i,z in enumerate(informative)
+                    if z is not None and abs(abs(z)-60)<=ANGLE_EPS]
+    if chi_boundary:
         boundary.append("chi")
-    frame_boundary = bool(boundary)
+    # A marginal torsion must not invalidate a different, well-resolved torsion.
+    frame_boundary = "local_backbone" in boundary or (bool(chi_boundary) and not large)
     result = dict(status="no_witness", backbone_rmsd=info["anchor_rmsd"],
                   permutation=side["permutation"], large_chi=large, chi_change=chi, atoms=[])
     # A short side chain can turn far without moving two angstroms. A long one
@@ -198,8 +201,10 @@ def rotamer(left, right, before, after, prior=None, groups=None):
         effect, members = distance_effects(x[k],y[k],before,after,groups)
         if members:
             transfers.append(dict(atom=k,effects=members))
+        if any(m.get("boundary") for m in members):
+            boundary.append("member:"+k)
         if (frame_boundary or (effect and effect.get("boundary")) or
-                abs(movement-2)<=POSITION_EPS or any(m.get("boundary") for m in members)):
+                abs(movement-2)<=POSITION_EPS):
             boundary.append(k)
             continue
         if not large and movement<2. and not effect:
@@ -223,6 +228,8 @@ def rotamer(left, right, before, after, prior=None, groups=None):
     result["distal_target_effect"] = lever
     result["member_effects"] = transfers
     result["boundary"] = boundary
+    if chi_boundary:
+        result["boundary_chi_indices"] = chi_boundary
     if result["atoms"]:
         result["status"] = ("target_facing_change" if any(a["target_effect"] for a in result["atoms"])
                             else "local_rotation")
@@ -341,6 +348,9 @@ def assess(layout, left, right, result, before, after, holo=None):
                 unknown.add(motion+"_limited")
             elif rel["degrees"]>=10 or rel["max_centroid_shift"]>=2:
                 reasons.add(motion)
+    # Subthreshold atom support is diagnostic only, never repeated overlap.
+    if any(e.get("status")=="below_witness" and e.get("contacts") for e in (before,after)):
+        unknown.add("single_atom_overlap")
     if any("projected" not in e for e in (before,after)):
         unknown.add("unstable_or_missing_projection")
     elif any(e["status"]=="no_receptor_observations" for e in (before,after)):
