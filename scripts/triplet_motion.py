@@ -26,6 +26,7 @@ from triplet_motion_math import Frame, pair_changes
 from triplet_motion_state import Layout, State, check_image
 from triplet_motion_compare import add_fixed, compare, equivalent, packed, project
 from triplet_motion_space import local_support, Window
+from triplet_motion_guard import assess, measured_target, placement
 
 
 def frozen_panel(dev, manifest_pin, pilot_pin):
@@ -180,6 +181,7 @@ def run_site(db, case, out, domains_spec=None):
     model = Model(row["holo_path"],row["holo_sha"],row["holo_pdb"],ident["model_scope"][0])
     holo = State(layout,model,reg,holo=True)
     target = model.target(ident,members)
+    projections = {"H": measured_target(holo,target)}
     drop = {(target["members"][a[0]]["identity"][0],a[4]) for a in target["atoms"]}
     reference = Neighborhood(model,ident["assembly"],holo.instances.values(),drop)
     environment = reference.probe(target["xyz"],target["atoms"])
@@ -230,6 +232,8 @@ def run_site(db, case, out, domains_spec=None):
             measurement["space"] = grid.measure(probe,fits["core"][0])
             measurement["original_issues"] = dict(obj.issues)
             measurement["assignment"] = state.instances
+            projections[key] = placement(layout,holo,state,target,obj,r["apo_assembly"])
+            store(dst,"placement",key,projections[key])
             if g["transform"] is None:
                 prior[key]=(state,fits)
             else:
@@ -248,6 +252,9 @@ def run_site(db, case, out, domains_spec=None):
         t1 = time.monotonic() - ah_time
         for key,measurement in pending.items():
             add_fixed(layout,holo,states[key],fixed,measurement)
+            risk = assess(layout,holo,states[key],measurement,projections["H"],projections[key])
+            store(dst,"guard_HA",key,risk)
+            stats["HA_"+risk["decision"]] += 1
             stats["holo_apo"] += 1
             stats.update(measurement["flags"])
             store(dst,"HA",key,measurement)
@@ -256,6 +263,9 @@ def run_site(db, case, out, domains_spec=None):
             # Source b -> target a, in numerical (pid,q) order, not lexical order.
             record,_ = compare(layout,b,a,fixed,reference=prior[a.key][1]["core"][0],domains=domains)
             store(dst,"AA",a.key+"|"+b.key,record)
+            risk = assess(layout,b,a,record,projections[b.key],projections[a.key],holo)
+            store(dst,"guard_AA",a.key+"|"+b.key,risk)
+            stats["AA_"+risk["decision"]] += 1
             stats["apo_apo"] += 1
             if a.key.split(".")[0]==b.key.split(".")[0]:
                 stats["within"] += 1
@@ -268,6 +278,9 @@ def run_site(db, case, out, domains_spec=None):
             origin = rec["reuse_source"]
             pair,_ = compare(layout,state,prior[origin][0],fixed,domains=domains)
             store(dst,"symmetric_check",key,pair)
+            risk = assess(layout,state,prior[origin][0],pair,projections[key],projections[origin],holo)
+            store(dst,"guard_symmetric",key,risk)
+            stats["sym_"+risk["decision"]] += 1
             stats["symmetric_checks"] += 1
         require(stats["apo_apo"]==case["edges"] and stats["within"]==case["within"], "Edge count")
         stats["base"] = len(base)

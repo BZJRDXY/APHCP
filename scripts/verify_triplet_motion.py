@@ -183,6 +183,65 @@ def contact_check(source, state, result, raw, error, stats):
             stats["member_channels"]+=1
 
 
+@lru_cache(3)
+def receptor_metadata(filename, model):
+    """Look up author identities and occupancy directly, with no guard-side atom list."""
+    block=gemmi.cif.read(filename).sole_block()
+    protein=set(block.find_values("_entity_poly.entity_id"))
+    meta={}
+    keys="id label_entity_id auth_seq_id pdbx_PDB_ins_code occupancy pdbx_PDB_model_num"
+    for serial,entity,auth,ins,occ,m in block.find(["_atom_site."+k for k in keys.split()]):
+        if int(m)!=model or entity not in protein or occ in (".","?") or float(occ)<.5:
+            continue
+        require(int(serial) not in meta,"Duplicate atom serial")
+        meta[int(serial)] = gemmi.cif.as_string(auth)+gemmi.cif.as_string(ins)
+    return meta
+
+
+def raw_receptor(source, state, meta):
+    ops,_,raw,_=source
+    pos,ids=[],[]
+    for chain in state["chains"].values():
+        inst=chain["instance"]
+        _,rot,t=ops[inst]
+        for serial,(lab,num,comp,name,alt,point) in raw.items():
+            if lab==chain["label"] and serial in meta and alt==".":
+                ids.append([inst,num,meta[serial],comp,name,serial])
+                pos.append(rot@point+t)
+    return np.asarray(pos),ids
+
+
+def verify_contacts(payload, projections, receptor, error):
+    """Reconstruct the full intersection. Reject missing, invented and duplicated witnesses."""
+    positions,ids=receptor
+    require(len(positions)==len(ids) and len(projections)==2,"Missing raw positions")
+    n=len(projections[0])
+    want={}
+    for offset in range(0,len(positions),2048):
+        block=positions[offset:offset+2048]
+        d,e=[cdist(p,block) for p in projections]
+        for i,j in zip(*np.where(np.maximum(d,e)<1.8)):
+            atom=ids[offset+j]
+            want[i,atom[0],atom[-1]]=(atom,[d[i,j],e[i,j]])
+    n_target=len({k[0] for k in want})
+    n_receptor=len({k[1:] for k in want})
+    for rec in payload["contacts"]:
+        i,atom=rec["target"],rec["receptor"]
+        require(type(i) is int and 0<=i<n and len(atom)==6, "Invalid contact index")
+        match=want.pop((i,atom[0],atom[-1]),None)
+        require(match and atom==match[0],"Unmatched contact atom")
+        channel="backbone" if atom[4] in ("N","CA","C","O","OXT") else "sidechain"
+        require(rec["kind"]==channel,"Contact class")
+        error("contact_pair_A",np.asarray(match[1]),rec["distances"])
+    require(not want,"Missing contacts")
+    if not ids:
+        require(payload["status"]=="no_receptor_observations","Missing receptor")
+        return
+    require((n_target,n_receptor)==(payload["target_atoms"],payload["receptor_atoms"]),"Contact counts")
+    expected="repeated_overlap" if min(n_target,n_receptor)>=2 else "below_witness"
+    require(payload["status"]==expected,"Incorrect contact result")
+
+
 def check_local_control(control,source,case,link,c,raw_holo,error,stats):
     """Compare the deposited site pairs with no full register, filter or fitted transform."""
     a,b = link[:2]
@@ -205,6 +264,56 @@ def check_local_control(control,source,case,link,c,raw_holo,error,stats):
     x,y = zip(*(ref[k] for k in sorted(ref)))
     error("limited_distances_A",pdist(y)-pdist(x),control["distances"]["delta"])
     stats["local_controls"]+=1
+
+
+def verify_decision(guard,row):
+    """Check semantics and denominator, independently of whether a candidate is useful."""
+    require(guard["scope"]=="diagnostic_only","Guard scope")
+    decision = "protect" if guard["keep"] else "unresolved" if guard["uncertain"] else "no_trigger"
+    require(decision==guard["decision"] and set(row["flags"])<=set(guard["uncertain"]),
+            "Lost restrictions")
+    strict={int(i) for i,ev in guard["side_evidence"].items() if ev.get("first_torsion_witness")}
+    require(sorted(strict)==guard["first_torsion_positions"],"Missing first-torsion position")
+    for ev in guard["side_evidence"].values():
+        for diagnostic in ("short_target_effect","distal_target_effect"):
+            if ev.get(diagnostic):
+                require(diagnostic in guard["uncertain"],"Unreported partial evidence")
+    for k in guard["first_torsion_positions"]:
+        evidence = guard["side_evidence"][str(k)]
+        require(evidence["status"]=="target_facing_change" and 1 in evidence["large_chi"] and
+                evidence["first_torsion_witness"] and "target_facing_change" in guard["keep"],
+                "Missing side-chain witness")
+    for k,t in guard["ca_only"].items():
+        errors = [row["fits"][frame].get("anchor_rmsd") for frame in ("global","pocket")]
+        expected = None if None in errors else max(errors)<=float(k)
+        require(t is expected,"CA comparator mismatch")
+
+
+def verify_placement(payload, x, y, target, pocket, error, receptor=None):
+    if payload["status"]=="unresolved":
+        require("projected" not in payload and payload.get("reason"),"Unknown placement")
+        return
+    require(len(payload["arms"])==len(payload["projected"])==2,"Missing second projection")
+    require(receptor is not None,"Missing independent receptor evidence")
+    seen=set()
+    rebuilt=[]
+    for arm,xyz in zip(payload["arms"],payload["projected"]):
+        idx = arm["indices"]
+        require(idx and not seen.intersection(idx) and len(idx)==len(set(idx)) and
+                min(idx)>=0 and max(idx)<len(x) and not pocket[idx].any(),"Invalid support")
+        seen.update(idx)
+        a,b=x[idx],y[idx]
+        u,v=a.mean(0),b.mean(0)
+        rot=independent_rotation(a-u,b-v)
+        rebuilt.append((target-u)@rot.T+v)
+        error("support_A",rebuilt[-1],xyz)
+        error("support_matrix",rot,arm["rotation"],1e-8)
+        error("support_translation",v-rot@u,arm["translation"])
+        error("support_rmsd_A",np.sqrt(np.mean(np.sum(((a-u)@rot.T+v-b)**2,axis=1))),arm["rmsd"])
+    spread=float(np.max(np.linalg.norm(rebuilt[0]-rebuilt[1],axis=1)))
+    require(spread<=1.,"Inconsistent projection")
+    error("projection_spread_A",spread,payload["spread"])
+    verify_contacts(payload,rebuilt,receptor,error)
 
 
 def audit_edge(row, x, y, fixed, pocket, stats, error):
@@ -280,6 +389,8 @@ def audit(args):
             pocket=np.zeros(len(layout["names"]),bool)
             pocket[layout["pocket"]]=True
             point={}
+            guarded="triplet_motion_guard.py" in config["code"]
+            seen_placements=set()
             eligible={f"{p[0]}.{p[1]}":p for p in case["eligible"]}
             base=[f"{a}.{b}" for a,b in case["base"]]
             meta=dict(rows("relation"))
@@ -324,6 +435,20 @@ def audit(args):
                     raw=rd.execute("select payload from data where kind='HA' and key=?",(key,)).fetchone()
                     contact_check(source,state,unpack(raw[0]),src,error,stats)
                 point[key]=check_positions(layout,state,src,root,db,seq,stats,error,eid)
+                if guarded and key!="H":
+                    payload=rd.execute("select payload from data where kind='placement' and key=?",(key,)).fetchone()
+                    require(payload,"Missing projection")
+                    observation=unpack(payload[0])
+                    require(observation["key"]==key,"Projection identity")
+                    receptor=raw_receptor(src,state,receptor_metadata(filename,row[7]))
+                    # Key order in SQLite may place H after the numbered Apo rows.
+                    ref=np.full_like(point[key],np.nan)
+                    ref[root["ca_index"]]=root["ca"]
+                    verify_placement(observation,ref,point[key],np.array(source["target"]["xyz"]),
+                                     pocket,error,receptor)
+                    seen_placements.add(key)
+                    stats["placements"]+=1
+                    stats["contact_witnesses"]+=len(observation.get("contacts",[]))
             require(point.keys()==expected|{"H"},"State set")
             diagnostic={k for k,r in eligible.items() if r[-2]&255==1}
             for key,record in rows("local_control"):
@@ -333,8 +458,15 @@ def audit(args):
             fixed=np.logical_and.reduce([np.isfinite(x).all(1) for x in point.values()])
             require(np.array_equal(fixed,unmask(source["fixed_mask"],len(fixed))),"Fixed mask")
             flags=Counter()
+            if guarded:
+                require({k for k, in rd.execute("select key from data where kind='placement'")}==
+                        seen_placements==expected,"Projection keys")
             for kind,keys in [("HA",expected),("AA",{a+"|"+b for a,b in combinations(base,2)}),
                               ("symmetric_check",extra)]:
+                if guarded:
+                    tag="guard_"+("symmetric" if kind=="symmetric_check" else kind)
+                    require({k for k, in rd.execute("select key from data where kind=?",(tag,))}==keys,
+                            "Guard keys disagree")
                 for k,row in rows(kind):
                     keys.remove(k)
                     if kind=="symmetric_check":
@@ -343,6 +475,10 @@ def audit(args):
                         a,b=("H",k) if kind=="HA" else k.split("|")[::-1]
                     require((row["source"],row["target"])==(a,b),"Edge direction")
                     audit_edge(row,point[a],point[b],fixed,pocket,stats,error)
+                    if guarded:
+                        payload=rd.execute("select payload from data where kind=? and key=?",(tag,k)).fetchone()
+                        verify_decision(unpack(payload[0]),row)
+                        stats["guarded"]+=1
                     stats[kind]+=1
                     if kind=="HA":
                         flags.update(row["flags"])

@@ -151,9 +151,17 @@ def body_changes(x, y, regions):
             continue
         relative = frames[i].inverse().after(frames[j])
         z = x[regions[j]].mean(0)
+        u = x[regions[i]].mean(0)
+        # Motion of j in i and i in j are generally different (different lever
+        # arms). Both norms are invariant on reversing the observations because
+        # each rigid fit maps its own centroid exactly to the target centroid.
+        forward = relative.apply(z)-z
+        backward = relative.inverse().apply(u)-u
         gap = [np.linalg.norm(a[regions[i]].mean(0)-a[regions[j]].mean(0)) for a in (x,y)]
         between.append(dict(pair=[i, j], status="measured", degrees=angle(relative.r),
-                            centroid_shift_in_first=(relative.apply(z)-z).tolist(),
+                            centroid_shift_in_first=forward.tolist(),
+                            centroid_shift_in_second=backward.tolist(),
+                            max_centroid_shift=float(max(np.linalg.norm(forward),np.linalg.norm(backward))),
                             delta_separation=float(gap[1]-gap[0]), **relative.record()))
     return dict(bodies=parts, relative=between)
 
