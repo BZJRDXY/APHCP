@@ -275,6 +275,10 @@ def verify_decision(guard,row):
     strict={int(i) for i,ev in guard["side_evidence"].items() if ev.get("first_torsion_witness")}
     require(sorted(strict)==guard["first_torsion_positions"],"Missing first-torsion position")
     for ev in guard["side_evidence"].values():
+        if ev.get("boundary"):
+            require("numeric_boundary" in guard["uncertain"],"Missing threshold warning")
+        if ev.get("member_effects"):
+            require("member_distance_only" in guard["uncertain"],"Missing target member warning")
         if ev["status"]=="projection_distance_only":
             require(ev["status"] in guard["uncertain"] and not ev["large_chi"] and
                     not ev["first_torsion_witness"] and not ev["distal_target_effect"] and
@@ -445,6 +449,9 @@ def audit(args):
                     require(payload,"Missing projection")
                     observation=unpack(payload[0])
                     require(observation["key"]==key,"Projection identity")
+                    if "projected" in observation:
+                        require(observation.get("members")==[t[0] for t in source["target"]["atoms"]],
+                                "Inconsistent projected member keys")
                     receptor=raw_receptor(src,state,receptor_metadata(filename,row[7]))
                     # Key order in SQLite may place H after the numbered Apo rows.
                     ref=np.full_like(point[key],np.nan)

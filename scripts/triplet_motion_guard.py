@@ -10,6 +10,10 @@ from scipy.spatial import cKDTree
 from triplet_motion_math import BACKBONE, SIDE, fit, side_measure, RING
 from triplet_sources import require
 
+# Numerical repeatability only, never a wider definition of a strong witness.
+POSITION_EPS = 1e-6
+ANGLE_EPS = 1e-5
+
 
 def support_pair(x, y, ids, distances, points, trim):
     """Rebuild two independent, non-pocket placements. Keep rejected support visible."""
@@ -96,26 +100,44 @@ def placement(layout, holo, state, target, model, assembly, eligible=None):
         points, arms, spread = candidate
         hit = witness(points,atoms,names)
         status["attempts"][method]=hit["status"]
-        status.update(method=method, projected=np.array(points), spread=spread, arms=arms, **hit)
+        status.update(method=method, projected=np.array(points), spread=spread, arms=arms,
+                      members=[a[0] for a in target["atoms"]], **hit)
         return status
     status["reason"]="no_stable_support"
     return status
 
 
-def target_distance(x, y, before, after):
-    """A signed interval, including all tested pairs of reference placements."""
-    if before is None or after is None:
-        return None
-    a,b = [np.linalg.norm(z-p,axis=2).min(axis=1) for z,p in [(before,x),(after,y)]]
+def distance_interval(a, b):
     low,high = float(b.min()-a.max()),float(b.max()-a.min())
-    if low >= 1.5 and a.max() <= 4:
-        return dict(direction="away",lower=low,upper=high)
-    if high <= -1.5 and b.max() <= 4:
-        return dict(direction="toward",lower=low,upper=high)
+    for shift, near, direction in ((low,a.max(),"away"),(-high,b.max(),"toward")):
+        if shift>=1.5-POSITION_EPS and near<=4+POSITION_EPS:
+            result=dict(direction=direction,lower=low,upper=high)
+            if abs(shift-1.5)<=POSITION_EPS or abs(near-4)<=POSITION_EPS:
+                result["boundary"]=True
+            return result
     return None
 
 
-def rotamer(left, right, before, after, prior=None):
+def distance_effects(x, y, before, after, groups=None):
+    """Compare like members, even if a different member masks the nearest distance."""
+    if before is None or after is None:
+        return None, []
+    a,b = [np.linalg.norm(z-p,axis=2) for z,p in [(before,x),(after,y)]]
+    whole = distance_interval(a.min(axis=1),b.min(axis=1))
+    effects = []
+    if groups and len(groups)>1:
+        for member, idx in groups.items():
+            effect = distance_interval(a[:,idx].min(axis=1),b[:,idx].min(axis=1))
+            if effect and (not whole or effect["direction"]!=whole["direction"]):
+                effects.append(dict(member=member,**effect))
+    return whole,effects
+
+
+def target_distance(x, y, before, after):
+    return distance_effects(x,y,before,after)[0]
+
+
+def rotamer(left, right, before, after, prior=None, groups=None):
     """Local, backbone-conditioned torsion and distal atom evidence.
 
     A large torsion alone or an exchange of indistinguishable atom labels
@@ -133,7 +155,7 @@ def rotamer(left, right, before, after, prior=None):
     if not all(k in x and k in y for k in BACKBONE+SIDE[name]):
         return dict(status="partial_side_or_backbone")
     t,info = fit(*(np.array([s[k] for k in BACKBONE[:3]]) for s in (x,y)))
-    if t is None or info["anchor_rmsd"]>.35:
+    if t is None or info["anchor_rmsd"]>.35+POSITION_EPS:
         return dict(status="unstable_local_frame")
     safe = left.ring_safe and right.ring_safe
     # For non-rings the raw angle difference is intrinsic and independent of
@@ -154,19 +176,32 @@ def rotamer(left, right, before, after, prior=None):
     informative = chi[:]
     if name in ("ASP","GLU","LEU","VAL") or (name in ("PHE","TYR") and not safe):
         informative = informative[:-1]
-    large = [i+1 for i,z in enumerate(informative) if z is not None and abs(z)>=60]
+    large = [i+1 for i,z in enumerate(informative) if z is not None and abs(z)>60+ANGLE_EPS]
+    boundary = []
+    if abs(info["anchor_rmsd"]-.35)<=POSITION_EPS:
+        boundary.append("local_backbone")
+    if any(z is not None and abs(abs(z)-60)<=ANGLE_EPS for z in informative):
+        boundary.append("chi")
+    frame_boundary = bool(boundary)
     result = dict(status="no_witness", backbone_rmsd=info["anchor_rmsd"],
                   permutation=side["permutation"], large_chi=large, chi_change=chi, atoms=[])
     # A short side chain can turn far without moving two angstroms. A long one
     # can move its tip substantially without any individual 60-degree change.
-    ambiguous = any(z is None or abs(z)>=60 for z in chi) and not large
+    ambiguous = any(z is None or abs(z)>60+ANGLE_EPS for z in chi) and not large
     strict, short, lever = [], [], []
     result["distal"] = []
+    transfers = []
     for k in SIDE[name]:
         if k in exchange or k=="CB":
             continue
         movement = float(np.linalg.norm(t.apply(x[k])-y[k]))
-        effect = target_distance(x[k],y[k],before,after)
+        effect, members = distance_effects(x[k],y[k],before,after,groups)
+        if members:
+            transfers.append(dict(atom=k,effects=members))
+        if (frame_boundary or (effect and effect.get("boundary")) or
+                abs(movement-2)<=POSITION_EPS or any(m.get("boundary") for m in members)):
+            boundary.append(k)
+            continue
         if not large and movement<2. and not effect:
             continue
         evidence = dict(name=k, displacement=movement, target_effect=effect)
@@ -186,6 +221,8 @@ def rotamer(left, right, before, after, prior=None):
     result["first_torsion_witness"] = strict
     result["short_target_effect"] = short
     result["distal_target_effect"] = lever
+    result["member_effects"] = transfers
+    result["boundary"] = boundary
     if result["atoms"]:
         result["status"] = ("target_facing_change" if any(a["target_effect"] for a in result["atoms"])
                             else "local_rotation")
@@ -193,6 +230,10 @@ def rotamer(left, right, before, after, prior=None):
         result["status"] = "short_target_effect"
     elif lever:
         result["status"] = "distal_target_effect"
+    elif boundary:
+        result["status"] = "numeric_boundary"
+    elif transfers:
+        result["status"] = "member_distance_only"
     elif ambiguous:
         result["status"] = "ambiguous_angle_or_symmetry"
     elif not large and any(ev["target_effect"] for ev in result["distal"]):
@@ -254,6 +295,7 @@ def measured_target(holo, target):
     if target["has_alt"] or any(a[-1]<.5 for a in target["atoms"]):
         return dict(key=holo.key, status="unresolved")
     return dict(key=holo.key, status="holo_target",
+                members=[a[0] for a in target["atoms"]],
                 projected=np.stack([target["xyz"],target["xyz"]]))
 
 
@@ -309,16 +351,29 @@ def assess(layout, left, right, result, before, after, holo=None):
         else:
             # Even two occluded observations can differ in which atoms block the site.
             unknown.add("both_have_receptor_overlap")
-    local = {}
+    local, groups = {}, {}
+    if "projected" in before and "projected" in after:
+        # Missing identifiers are allowed only for synthetic / legacy single-member tests.
+        labels=before.get("members")
+        require(labels==after.get("members"),"Mismatched target identity")
+        if labels is not None:
+            require(len(labels)==before["projected"].shape[1]==after["projected"].shape[1],
+                    "Wrong member count")
+            for j,label in enumerate(labels):
+                groups.setdefault(label,[]).append(j)
     for i in layout.pocket:
         observed = result["local"][str(i)].get("comparisons",[])
         prior = observed[0]["sidechain"] if len(observed)==1 else None
-        item = rotamer(left.site.get(i),right.site.get(i),before.get("projected"),after.get("projected"),prior)
+        item = rotamer(left.site.get(i),right.site.get(i),before.get("projected"),after.get("projected"),prior,groups)
         kind = item["status"]
         if item.get("short_target_effect"):
             unknown.add("short_target_effect")
         if item.get("distal_target_effect"):
             unknown.add("distal_target_effect")
+        if item.get("boundary"):
+            unknown.add("numeric_boundary")
+        if item.get("member_effects"):
+            unknown.add("member_distance_only")
         if kind in ("target_facing_change","local_rotation"):
             reasons.add(kind)
         elif kind not in ("no_witness","not_applicable"):

@@ -176,6 +176,36 @@ class TestGuard(unittest.TestCase):
             self.assertAlmostEqual(abs(witness["chi_change"][0]),50.)
             self.assertEqual(rotamer(left,right,pts+20,pts+20)["status"],"no_witness")
 
+    def test_member_transfer_hidden_by_whole_minimum(self):
+        a,b,_=self.lys_pair(38.)
+        x,y=[r.states[""]["NZ"] for r in (a,b)]
+        u=(x-y)/np.linalg.norm(x-y)
+        pts=np.array([x+3.2*u,y-3.2*u])
+        for order in ([0,1],[1,0]):
+            p=np.stack([pts[order]]*2)
+            ev=rotamer(a,b,p,p,groups={order[0]:[0],order[1]:[1]})
+            self.assertEqual(ev["status"],"member_distance_only")
+            nz=next(r for r in ev["member_effects"] if r["atom"]=="NZ")
+            self.assertEqual({r["member"]:r["direction"] for r in nz["effects"]},
+                             {0:"away",1:"toward"})
+            self.assertFalse(ev["first_torsion_witness"])
+            self.assertEqual(rotamer(a,b,p+50,p+50,groups={0:[0],1:[1]})["status"],"no_witness")
+
+    def test_roundoff_does_not_decide_thresholds(self):
+        rng=np.random.default_rng(47)
+        for deg,near in ((38.,4.),(60.,3.2)):
+            for _ in range(50):
+                a,b,_=self.lys_pair(deg)
+                x,y=[r.states[""]["NZ"] for r in (a,b)]
+                q,_=np.linalg.qr(rng.normal(size=(3,3)))
+                offset=rng.normal(size=3)*100
+                pts=np.tile((x+near*(x-y)/np.linalg.norm(x-y))@q+offset,(2,1,1))
+                for rec in (a,b):
+                    rec.states[""]={k:v@q+offset for k,v in rec.states[""].items()}
+                ev=rotamer(a,b,pts,pts)
+                self.assertEqual(ev["status"],"numeric_boundary")
+                self.assertFalse(ev["first_torsion_witness"])
+
     def test_relative_motion_is_invariant_to_body_order_name_and_direction(self):
         p=np.vstack((2*np.eye(3),-2*np.eye(3)))
         theta=np.radians(8.)
