@@ -162,8 +162,10 @@ def compact_structure(model,assembly,copies,role,target=None):
     names=("group_PDB id type_symbol label_atom_id label_alt_id label_comp_id label_asym_id "
            "label_entity_id label_seq_id pdbx_PDB_ins_code Cartn_x Cartn_y Cartn_z occupancy "
            "B_iso_or_equiv pdbx_formal_charge auth_seq_id auth_comp_id auth_asym_id auth_atom_id pdbx_PDB_model_num").split()
-    atoms=block.init_loop("_atom_site.",names)
+    block.init_loop("_atom_site.",names)
     rows={}
+    selected={model.assembly(assembly)[inst][0] for inst in copies}
+    seen=set()
     for m in model.st:
         if m.num!=model.model:
             continue
@@ -172,20 +174,27 @@ def compact_structure(model,assembly,copies,role,target=None):
                 for a in res:
                     if a.element.is_hydrogen or not a.occ>0:
                         continue
-                    require(a.serial not in rows,"Non-unique source atom ID")
+                    require(a.serial not in seen,"Non-unique source atom ID")
+                    seen.add(a.serial)
+                    if res.subchain not in selected:
+                        continue
                     rows[a.serial]=(chain.name,res.entity_id,res.seqid.num,res.seqid.icode.strip(),
                                     a.b_iso,a.charge,res.het_flag)
+    del seen
     allowed={}
     if target:
         for j,name,alt,el,serial,occ in target["atoms"]:
             member=target["members"][j]["identity"]
             require((member[0],serial) not in allowed,"Repeated target atom")
             allowed[member[0],serial]=j
-    mapping=[]
+    # Keep the crosswalk in the CIF loop, not a second assembly-sized Python list.
+    cross=block.init_loop("_aphcp_atom.",["id","source_id","source_label","source_author","operator","member"])
+    atoms=block.find_loop("_atom_site.id").get_loop()
+    total=0
     quote=gemmi.cif.quote
     for inst in sorted(copies):
         lab,op,t=model.assembly(assembly)[inst]
-        count=len(mapping)
+        count=total
         for ix in model.indices[lab]:
             label,pos,seq,comp,entity,a=model.atom_table[ix]
             key=(inst,a.serial)
@@ -194,22 +203,20 @@ def compact_structure(model,assembly,copies,role,target=None):
             author,eid,num,ins,b,charge,het=rows[a.serial]
             x,y,z=t.apply(a.xyz)
             require(np.isfinite([x,y,z]).all() and label==lab,"Invalid transformed position")
-            ordinal=str(len(mapping)+1)
+            total+=1
+            ordinal=str(total)
             qname=quote(a.name)
             atoms.add_row(["HETATM" if het=="H" else "ATOM",ordinal,a.element,qname,a.alt or ".",
                            quote(comp),quote(inst),quote(eid) if eid else "?",str(pos) if pos is not None else ".",
                            quote(ins) if ins else "?",f"{x:.8f}",f"{y:.8f}",f"{z:.8f}",f"{a.occupancy:.9g}",
                            f"{b:.8g}" if np.isfinite(b) else "?",str(charge) if charge else "?",
                            str(num),quote(comp),quote(inst),qname,str(model.model)])
-            mapping.append([ordinal,str(a.serial),quote(label),quote(author),quote(op),
-                            str(allowed.pop(key)) if target else "."])
-        require(len(mapping)>count,"Empty assembly instance")
+            cross.add_row([ordinal,str(a.serial),quote(label),quote(author),quote(op),
+                           str(allowed.pop(key)) if target else "."])
+        require(total>count,"Empty assembly instance")
     require(not allowed,"Missing target atom")
-    cross=block.init_loop("_aphcp_atom.",["id","source_id","source_label","source_author","operator","member"])
-    for row in mapping:
-        cross.add_row(row)
     raw=doc.as_string().encode()
-    return hashlib.sha256(raw).hexdigest(),len(raw),len(mapping),gzip.compress(raw,compresslevel=3,mtime=0)
+    return hashlib.sha256(raw).hexdigest(),len(raw),total,gzip.compress(raw,compresslevel=3,mtime=0)
 
 
 @lru_cache(1)
@@ -242,7 +249,39 @@ def motion(holo_model,apo_model,rel,target,identity,assembly):
                 metals=metals)
 
 
-def create_record(job):
+class BatchCache:
+    """Per worker group. Only reuse coordinates with exact source and instance pins."""
+    def __init__(self):
+        self.stats={"parsed":0,"model_hits":0,"exported":0,"asset_hits":0}
+        self.models={}
+        self.assets={}
+
+    def model(self,r,side,num):
+        path,pin,pdb=(r[side+"_"+k] for k in ("path","sha","pdb"))
+        key=path,pin,pdb,num
+        if key in self.models:
+            self.stats["model_hits"]+=1
+            self.models[key]=self.models.pop(key)
+            return self.models[key]
+        self.stats["parsed"]+=1
+        obj=Model(*key)
+        if len(self.models)>=2:
+            self.models.pop(next(iter(self.models)))
+        self.models[key]=obj
+        return obj
+
+    def component(self,model,assembly,copies,role,target=None):
+        identity=None if target is None else fingerprint([target["members"],target["atoms"]])
+        key=model.pin,model.pdb,model.model,assembly,tuple(sorted(copies)),role,identity
+        if key not in self.assets:
+            self.assets[key]=compact_structure(model,assembly,copies,role,target)
+            self.stats["exported"]+=1
+        else:
+            self.stats["asset_hits"]+=1
+        return self.assets[key]
+
+
+def create_record(job,cache=None):
     item,base,reg,pair_index=job
     t=time.monotonic()
     cpu=time.process_time()
@@ -251,8 +290,10 @@ def create_record(job):
     rel=get_relation(c,ch,m,r["pid"],r["qualified_no"])
     require(rel["flags"]==item["flags"] and rel["sid"]==item["sid"],"Chain audit changed")
     ident=ev["holo_identity"]
-    h=Model(r["holo_path"],r["holo_sha"],r["holo_pdb"],ident["model_scope"][0])
-    a=Model(r["apo_path"],r["apo_sha"],r["apo_pdb"],r["apo_model"])
+    if cache is None:
+        cache=BatchCache()
+    h=cache.model(r,"holo",ident["model_scope"][0])
+    a=cache.model(r,"apo",r["apo_model"])
     target=h.target(ident,ev["holo_target_members"])
     for link in rel["pairs"]:
         h.receptor(link["holo"])
@@ -262,9 +303,9 @@ def create_record(job):
     require(set(hset)=={v[0] for v in ident["binding_instances"]} and set(aset)==set(json.loads(r["apo_chains"])),
             "Unexpected receptor set")
     t1=time.monotonic()
-    pieces=[compact_structure(h,ident["assembly"],hset,"holo"),
-            compact_structure(a,r["apo_assembly"],aset,"apo"),
-            compact_structure(h,ident["assembly"],list({k[0] for k in ident["target_residue_instances"]}),"ligand",target)]
+    pieces=[cache.component(h,ident["assembly"],hset,"holo"),
+            cache.component(a,r["apo_assembly"],aset,"apo"),
+            cache.component(h,ident["assembly"],list({k[0] for k in ident["target_residue_instances"]}),"ligand",target)]
     evidence=dict(source=r,register=rel,target=target,chemistry=chemical_record(r["holo_path"],target,mapping),
                   original_members=ev["holo_target_members"],scope=dict(
                       eligibility="STAGED_STRUCTURAL_ONLY",direction="Holo_to_Apo",distances="angstrom",
