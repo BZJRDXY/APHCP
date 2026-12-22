@@ -35,7 +35,7 @@ def canonical(obj):
 
 def code_pins(context, volumes=False):
     scripts = ['run_triplet_science','triplet_science','triplet_native_read','triplet_sources',
-               'triplet_motion_math','verify_triplet_native','triplet_project']
+               'triplet_motion_math','verify_triplet_native','triplet_project','triplet_manifest']
     if volumes:
         scripts.append('triplet_volumes')
     if context:

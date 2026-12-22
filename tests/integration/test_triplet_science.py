@@ -21,12 +21,15 @@ def limited():
     def chain(instance):
         return dict(model=1,assembly='1',instance=instance,label=instance.split('.')[1],operator='4')
     pairs=[dict(holo=chain(f'{i}.A'),apo=chain(f'{i}.B')) for i in [1,2]]
-    h=dict(binding_instances=[['1.A'],['2.A']],target_residue_instances=[['1.D']],
+    h=dict(binding_instances=[['1.A','A','4'],['2.A','A','4']],target_residue_instances=[['1.D']],
            assembly='1',model_scope=[1],source_sha256='h')
+    site=[[f'{i}.A',7,'7','SER',f'{i}.B',3,'3','SER'] for i in (1,2)]
+    obs=dict(assembly='1',model=1,instance='1.B',required_chain_assignment=[['1.A','1.B'],['2.A','2.B']])
     r=dict(keys,record_no=5,holo_sha='h',holo_identity=json.dumps(h),structural_use=SCOPE,
+           observation=json.dumps(obs),mapped_site=json.dumps(site),
            correspondence='[["1.A","1.B"],["2.A","2.B"]]',apo_chains='["1.B","2.B"]',
            apo_model=1,apo_assembly='1')
-    e=dict(register=dict(keys,record_no=5,flags=1,pairs=pairs),source=r,restriction=dict(flags=1),
+    e=dict(register=dict(keys,record_no=5,flags=1,pairs=pairs,mapped_site=site),source=r,restriction=dict(flags=1),
            target=dict(members=[dict(identity=['1.D'])]),scope=dict(eligibility=SCOPE,
            direction='Holo_to_Apo',full_register=False))
     return dict(keys,scope=SCOPE,motion='limited',flags=1,evidence=e)
@@ -81,6 +84,30 @@ class Science(unittest.TestCase):
         a,b=r['evidence']['register']['pairs']
         a['apo'],b['apo']=b['apo'],a['apo']
         with self.assertRaises(ValueError): identity(r)
+
+    def test_coordinated_copy_swap(self):
+        r=limited()
+        e=r['evidence']
+        a,b=e['register']['pairs']
+        a['apo'],b['apo']=b['apo'],a['apo']
+        e['source']['correspondence']='[["1.A","2.B"],["2.A","1.B"]]'
+        with self.assertRaisesRegex(ValueError,'Wrong source observation'): identity(r)
+
+    def test_wrong_pocket_copy(self):
+        r=limited()
+        e=r['evidence']
+        e['register']['mapped_site'][0][4]='2.B'
+        with self.assertRaisesRegex(ValueError,'Wrong pocket register'): identity(r)
+        e['source']['mapped_site']=json.dumps(e['register']['mapped_site'])
+        with self.assertRaisesRegex(ValueError,'Unbound pocket residue'): identity(r)
+
+    def test_binding_operator_and_missing_observation(self):
+        r=limited()
+        r['evidence']['register']['pairs'][0]['holo']['operator']='1'
+        with self.assertRaisesRegex(ValueError,'Wrong Holo binding copy'): identity(r)
+        r=limited()
+        del r['evidence']['source']['observation']
+        with self.assertRaisesRegex(ValueError,'Missing copy evidence'): identity(r)
 
     def test_restriction(self):
         for k in ['guard_HA','layout','metals','HA','placement']:

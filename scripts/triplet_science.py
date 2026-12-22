@@ -6,6 +6,7 @@ import json
 import numpy as np
 from scipy.spatial import cKDTree
 
+from triplet_manifest import chain_map, check_map
 from triplet_motion_math import Frame, fit, rms, angle
 from triplet_sources import require
 
@@ -36,6 +37,16 @@ def identity(record):
     require(len(pairs) == len(corr) == len(assignment) == len(set(assignment.values())) > 0
             and assignment == dict(corr) and set(assignment) == {x[0] for x in h['binding_instances']}
             and set(assignment.values()) == set(json.loads(r['apo_chains'])), 'Wrong chain assignment')
+    # A restricted observation has no fitted states to catch a coordinated copy swap.
+    require('observation' in r and 'mapped_site' in r and 'mapped_site' in reg, 'Missing copy evidence')
+    obs = json.loads(r['observation'])
+    expected, _ = chain_map([x[0] for x in h['binding_instances']], obs)
+    require(dict(expected) == assignment and str(obs['assembly']) == r['apo_assembly']
+            and obs['model'] == r['apo_model'], 'Wrong source observation')
+    require(sorted([p['holo'][k] for k in ('instance','label','operator')] for p in pairs)
+            == sorted(h['binding_instances']), 'Wrong Holo binding copy')
+    require(reg['mapped_site'] == json.loads(r['mapped_site']), 'Wrong pocket register')
+    check_map(expected, reg['mapped_site'])
     require([m['identity'] for m in e['target']['members']] == h['target_residue_instances'], 'Target identity')
     limited = bool(record['flags'] & 255)
     require(record['motion'] == ('limited' if limited else 'measured') and
