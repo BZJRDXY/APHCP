@@ -11,7 +11,8 @@ def witness_keys(guard):
         for name in item.get("first_torsion_witness",[]):
             atom,=[a for a in item["atoms"] if a["name"]==name]
             effect=atom["target_effect"]
-            require(effect and not effect.get("boundary"),"Non-strict atom")
+            require(effect and not effect.get("boundary") and effect.get("direction") in ("toward","away"),
+                    "Non-strict atom")
             keys.add((int(i),name,effect["direction"]))
     return keys
 
@@ -35,13 +36,17 @@ def comparable_atom(position,name):
 def adjudicate(key,prior_guard,edge_guard,old_atom,new_atom,frame,reversed_edge=False):
     """All directions are relative to increasing distance from the same target.
     An edge from previous Apo to added Apo is compared to Holo to added Apo.
+    Reversing this edge never reverses the prior Holo-to-Apo key.
     """
     i,name,direction=key
+    require(type(i) is int and direction in ("toward","away"),"Invalid witness key")
     prior=prior_guard["side_evidence"].get(str(i),{})
     edge=edge_guard["side_evidence"].get(str(i),{})
     prior_status=prior.get("status","no_witness")
     if old_atom!="observed":
         previous=old_atom
+    elif (i,name,direction) in witness_keys(prior_guard):
+        previous="already_observed"
     elif prior.get("boundary") or prior_status not in {
             "target_facing_change","local_rotation","no_witness","ambiguous_angle_or_symmetry"}:
         previous="uncertain"

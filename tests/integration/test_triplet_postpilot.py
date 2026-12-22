@@ -36,6 +36,35 @@ class Witness(unittest.TestCase):
         self.assertTrue(self.run_case(guard(direction='away'),rev=True)['supported'])
         self.assertEqual(self.run_case(guard(),frame=False)['direct'],'frame_unknown')
 
+    def test_existing_key_is_not_new(self):
+        prior=guard()
+        prior['side_evidence']['1']['status']='target_facing_change'
+        for key,edge,rev in [((1,'OG','toward'),guard(),False),
+                             ([1,'OG','toward'],guard(direction='away'),True)]:
+            v=adjudicate(key,prior,edge,'observed','observed',True,rev)
+            self.assertEqual(v['direct'],'same_direction')
+            self.assertFalse(v['supported'])
+            self.assertEqual(v['previous'],'already_observed')
+
+    def test_novelty_requires_the_exact_prior_key(self):
+        for prior in (guard(direction='away'),guard(atom='CG'),guard(2)):
+            v=adjudicate((1,'OG','toward'),prior,guard(),'observed','observed',True)
+            self.assertTrue(v['supported'])
+
+    def test_bad_direction_cannot_be_reversed_into_evidence(self):
+        with self.assertRaises(ValueError):
+            adjudicate((1,'OG','away'),guard(5),guard(direction='unknown'),
+                       'observed','observed',True,True)
+        with self.assertRaises(ValueError):
+            adjudicate(('1','OG','toward'),guard(),guard(),'observed','observed',True)
+
+    def test_prior_uncertainty_is_not_absence(self):
+        prior=guard(atom='CG')
+        prior['side_evidence']['1']['boundary']=['OG']
+        v=adjudicate((1,'OG','toward'),prior,guard(),'observed','observed',True)
+        self.assertEqual(v['previous'],'uncertain')
+        self.assertFalse(v['supported'])
+
     def test_equivalence(self):
         self.assertEqual(comparable_atom(NS(name='ASP'),'OD2'),'symmetric')
         self.assertEqual(comparable_atom(None,'CZ'),'not_visible')
