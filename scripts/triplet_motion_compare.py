@@ -103,11 +103,16 @@ def add_fixed(layout, left, right, fixed, row):
     stats["mask"] = packed(core)
     if any(not np.any(m & core) for m in layout.masks.values()):
         stats["missing_chain_support"] = True
-    row["fixed"] = dict(n=int(site.sum()),mask=packed(site),rmsd=None)
+    row["fixed"] = dict(n=int(site.sum()),mask=packed(site),rmsd=None,pocket_max=None)
+    # fixed_core historically scored every pair-visible pocket position.
+    # Retain it and expose the genuinely fixed score independently.
+    stats["score_mask"] = packed(layout.mask & left.valid & right.valid)
+    row["fixed"]["fit_mask"] = packed(core)
     if t is not None:
         stats.update(t.record())
         delta = right.ca[site]-t.apply(left.ca[site])
-        row["fixed"].update(rmsd=rms(delta),vectors=delta.tolist())
+        row["fixed"].update(rmsd=rms(delta),vectors=delta.tolist(),
+                            pocket_max=float(np.linalg.norm(delta,axis=1).max()) if len(delta) else None)
         p = layout.mask & left.valid & right.valid
         d = right.ca[p]-t.apply(left.ca[p])
         stats.update(pocket_rmsd=rms(d),pocket_shift=d.mean(0).tolist() if len(d) else None,

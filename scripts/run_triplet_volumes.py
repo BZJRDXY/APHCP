@@ -119,7 +119,7 @@ def inherit(c,reader,items):
     return reused
 
 
-def inspect(c,items,root):
+def inspect(c,items,root,*,check_packs=True):
     require(c.execute("pragma integrity_check").fetchall()==[("ok",)],"Catalog integrity")
     by_key={member_key(x):x for x in items}
     seen=set()
@@ -135,7 +135,8 @@ def inspect(c,items,root):
     size=0
     packs=[r[0] for r in c.execute("select distinct pack from location")]
     for h in packs:
-        size+=checked(object_path(root,h),h)
+        path=object_path(root,h)
+        size+=checked(path,h) if check_packs else path.stat().st_size
     return len(packs),size
 
 
@@ -217,7 +218,8 @@ def publish_version(args,items,config,begin,pair_index):
         require(not issues,"Some partitions failed. Review issue file and resume the same version.")
         require(set(batches)=={r[0] for r in c.execute("select seq from progress")},
                 "Incomplete batch checkpoint")
-        count,size=inspect(c,items,root)
+        # The mandatory final read below checks each whole pack before opening it.
+        count,size=inspect(c,items,root,check_packs=False)
         totals=sum((Counter(json.loads(x)) for x, in c.execute("select stats from progress")),Counter())
         require(config["engine"]==engine(args),"Code changed")
         checked(args.panel,args.panel_sha)
@@ -231,10 +233,11 @@ def publish_version(args,items,config,begin,pair_index):
     # Never publish an unverified manifest. The scratch copy has no catalog key.
     pending=root/(key+".pending")
     dump(pending,metadata)
-    with closing(Reader(root,pending,digest(pending)[0])) as reader:
-        for item in items:
-            record,_=reader.get(item["sid"],*member_key(item))
-            require(record["trial"]==item["trial"],"Lookup mismatch")
+    from triplet_parallel import parallel_verify
+    expected=[(v["sid"],*member_key(v),v["trial"],v["flags"]) for v in items]
+    metadata["readback"]=parallel_verify(root,pending,digest(pending)[0],expected,
+                                        min(args.jobs,32,max(1,len(items)//128)))
+    require(config["engine"]==engine(args),"Code changed during verification")
     metadata.update(last_invocation_s=time.monotonic()-begin,resumed_shards=len(done))
     dump(dst,metadata)
     dst.chmod(0o400)

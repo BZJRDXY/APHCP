@@ -332,8 +332,13 @@ def assess(layout, left, right, result, before, after, holo=None):
         value = fits[tag].get("anchor_rmsd")
         if value is not None and value>=2.0:
             reasons.add(tag+"_large")
+    # The fixed fit can be evaluated on two distinct sets. Preserve the
+    # pair-visible measurement separately and score the fixed arm only on its mask.
     for tag in ("core","fixed_core"):
-        if (fits[tag].get("pocket_max") or 0.)>=2.0:
+        peak = fits[tag].get("pocket_max")
+        if tag=="fixed_core":
+            peak=fixed.get("pocket_max",peak)
+        if (peak or 0.)>=2.0:
             reasons.add("pocket_displacement")
     if (result["distances"]["all"]["max_abs"] or 0.)>=2.:
         reasons.add("internal_distance_change")
