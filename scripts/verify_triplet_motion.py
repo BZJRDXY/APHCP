@@ -275,6 +275,11 @@ def verify_decision(guard,row):
     strict={int(i) for i,ev in guard["side_evidence"].items() if ev.get("first_torsion_witness")}
     require(sorted(strict)==guard["first_torsion_positions"],"Missing first-torsion position")
     for ev in guard["side_evidence"].values():
+        if ev["status"]=="projection_distance_only":
+            require(ev["status"] in guard["uncertain"] and not ev["large_chi"] and
+                    not ev["first_torsion_witness"] and not ev["distal_target_effect"] and
+                    any(a["target_effect"] and a["displacement"]<2. for a in ev["distal"]),
+                    "Incorrect projection-only evidence")
         for diagnostic in ("short_target_effect","distal_target_effect"):
             if ev.get(diagnostic):
                 require(diagnostic in guard["uncertain"],"Unreported partial evidence")

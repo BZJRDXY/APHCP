@@ -139,17 +139,35 @@ class TestGuard(unittest.TestCase):
             self.assertAlmostEqual(abs(ans["chi_change"][0]),80.)
             self.assertLess(ans["distal"][0]["displacement"],2.)
 
-    def test_moderate_angle_at_long_side_chain(self):
+    def lys_pair(self, degrees):
         x=dict(zip("N CA C O CB CG CD CE NZ".split(),
                    np.array([[-.52,1.35,0],[0,0,0],[-.55,-.77,1.19],[-.88,-.15,2.18],
                              [1.53,0,0],[2.1,-1.416,0],[3.63,-1.416,0],[4.2,-2.832,0],[5.69,-2.832,0]])))
-        t=np.radians(50.)
+        t=np.radians(degrees)
         c,s=np.cos(t),np.sin(t)
         rot=np.array([[1,0,0],[0,c,-s],[0,s,c]])
         y={k:rot@v if k in ("CG","CD","CE","NZ") else v for k,v in x.items()}
         u,v=x["NZ"],y["NZ"]
         pts=np.tile(u+3.2*(u-v)/np.linalg.norm(u-v),(2,1,1))
         a,b=[Position("LYS",{"":p},[],True,{}) for p in [x,y]]
+        return a,b,pts
+
+    def test_distance_change_below_both_rotamer_cutoffs(self):
+        for deg in (35.,38.,41.):
+            a,b,pts=self.lys_pair(deg)
+            for left,right,direction in ((a,b,"away"),(b,a,"toward")):
+                ev=rotamer(left,right,pts,pts)
+                self.assertEqual(ev["status"],"projection_distance_only")
+                self.assertFalse(ev["first_torsion_witness"] or ev["distal_target_effect"])
+                nz=next(i for i in ev["distal"] if i["name"]=="NZ")
+                self.assertAlmostEqual(nz["displacement"],5.664*np.sin(np.radians(deg/2)))
+                self.assertEqual(nz["target_effect"]["direction"],direction)
+                self.assertEqual(rotamer(left,right,pts+20,pts+20)["status"],"no_witness")
+        a,b,pts=self.lys_pair(20.)
+        self.assertEqual(rotamer(a,b,pts,pts)["status"],"no_witness")
+
+    def test_moderate_angle_at_long_side_chain(self):
+        a,b,pts=self.lys_pair(50.)
         for left,right in ((a,b),(b,a)):
             witness=rotamer(left,right,pts,pts)
             self.assertEqual(witness["status"],"distal_target_effect")

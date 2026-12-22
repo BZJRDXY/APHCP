@@ -166,13 +166,13 @@ def rotamer(left, right, before, after, prior=None):
         if k in exchange or k=="CB":
             continue
         movement = float(np.linalg.norm(t.apply(x[k])-y[k]))
-        if not large and movement<2.:
-            continue
         effect = target_distance(x[k],y[k],before,after)
+        if not large and movement<2. and not effect:
+            continue
         evidence = dict(name=k, displacement=movement, target_effect=effect)
         result["distal"].append(evidence)
         if not large:
-            if effect:
+            if effect and movement>=2.:
                 lever.append(k)
         elif movement>=2.:
             result["atoms"].append(evidence)
@@ -195,6 +195,9 @@ def rotamer(left, right, before, after, prior=None):
         result["status"] = "distal_target_effect"
     elif ambiguous:
         result["status"] = "ambiguous_angle_or_symmetry"
+    elif not large and any(ev["target_effect"] for ev in result["distal"]):
+        # Relative distance can change through the reference frame alone.
+        result["status"] = "projection_distance_only"
     return result
 
 
