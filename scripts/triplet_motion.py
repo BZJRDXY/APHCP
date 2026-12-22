@@ -3,7 +3,7 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack, closing
 from functools import lru_cache
-from itertools import combinations, islice
+from itertools import combinations, groupby, islice
 import json
 import os
 from pathlib import Path
@@ -171,7 +171,70 @@ def consensus_site(layout, left, right):
                 distances=pair_changes(left.ca[mask],right.ca[mask],layout.chains[mask]))
 
 
-def run_site(db, case, out, domains_spec=None):
+def edge_payload(context, pair):
+    layout, states, fixed, refs, domains, projections, holo = context
+    x,y = pair
+    a,b = states[x],states[y]
+    # Source b -> target a, in numerical (pid,q) order, not lexical order.
+    record,_ = compare(layout,b,a,fixed,reference=refs[x],domains=domains)
+    risk = assess(layout,b,a,record,projections[y],projections[x],holo)
+    return x+"|"+y, encode(record), encode(risk), risk["decision"]
+
+
+def original_payload(context, prepared):
+    """All mapped copies of one pair. Only return compact states, never a full structure."""
+    layout,holo,target,grid,domains = context
+    @lru_cache(maxsize=2)
+    def original(path,pin,pdb,num):
+        return Model(path,pin,pdb,num)
+    started = time.monotonic()
+    prior, rows = {}, []
+    def emit(kind, key, data):
+        rows.append((kind,key,data))
+    for r,link,g in prepared:
+        key = f'{r["pid"]}.{r["qualified_no"]}'
+        meta = {k:r[k] for k in ("pid","qualified_no","record_no","apo_pdb","apo_revision","apo_sha",
+                                 "apo_assembly","apo_model","cid","aid","mid","receipt_sha","annotation",
+                                 "restriction","role","structural_use","resolution","r_free")}
+        meta.update(flags=link["flags"],base_no=g["base_no"],findings=link["findings"],
+                    methods=[p["method"] for p in link["pairs"]])
+        emit("relation",key,meta)
+        if link["flags"] & 255:
+            # Permit only ambiguous alignment away from an otherwise verified pocket.
+            if link["flags"] & 255 == 1:
+                obj = original(r["apo_path"],r["apo_sha"],r["apo_pdb"],r["apo_model"])
+                limited = State(layout,obj,link)
+                emit("local_control",key,consensus_site(layout,holo,limited))
+            continue
+        obj = original(r["apo_path"],r["apo_sha"],r["apo_pdb"],r["apo_model"])
+        state = State(layout,obj,link)
+        emit("state",key,state)
+        probe = Neighborhood(obj,r["apo_assembly"],state.instances.values())
+        measurement, fits = compare(layout,holo,state,None,domains=domains)
+        measurement["projection"] = project(probe,target,fits)
+        measurement["support"] = local_support(layout,holo,state,target["xyz"],fits["core"][0])
+        measurement["space"] = grid.measure(probe,fits["core"][0])
+        measurement["original_issues"] = dict(obj.issues)
+        measurement["assignment"] = state.instances
+        emit("placement",key,placement(layout,holo,state,target,obj,r["apo_assembly"]))
+        if g["transform"] is None:
+            prior[key]=(state,fits)
+        else:
+            source = prior[f'{r["pid"]}.{g["base_no"]}']
+            check = restoration(layout,holo,state,source,g,measurement,probe,target,domains)
+            measurement["reuse_source"] = source[0].key
+            emit("reuse",key,check)
+        emit("result",key,(measurement, fits["core"][0] if g["transform"] is None else None))
+    return rows,original.cache_info().misses,time.monotonic()-started
+
+
+def pair_groups(prepared):
+    # Each symmetry base and every dependent copy must travel together.
+    for _,group in groupby(prepared,key=lambda t:t[0]["pid"]):
+        yield [(dict(row),link,plan) for row,link,plan in group]
+
+
+def run_site(db, case, out, domains_spec=None, edge_map=None, model_map=None):
     start = time.monotonic()
     prepared,members,excluded = panel_inputs(db,case)
     row,reg,_ = next(t for t in prepared if not t[1]["flags"]&255)
@@ -196,60 +259,42 @@ def run_site(db, case, out, domains_spec=None):
             dst.execute("pragma page_size=16384")
         dst.execute("create table data(kind text, key text, payload blob not null,primary key(kind,key))")
         store(dst,"state","H",holo.record())
-        # Process all copies of an original together; keep only mapped atoms for pair comparisons.
-        @lru_cache(maxsize=2)
-        def original(path,pin,pdb,num):
-            return Model(path,pin,pdb,num)
-        ah_time = 0.
-        for r,link,g in prepared:
-            key = f'{r["pid"]}.{r["qualified_no"]}'
-            meta = {k:r[k] for k in ("pid","qualified_no","record_no","apo_pdb","apo_revision","apo_sha",
-                                     "apo_assembly","apo_model","cid","aid","mid","receipt_sha","annotation",
-                                     "restriction","role","structural_use","resolution","r_free")}
-            meta.update(flags=link["flags"],base_no=g["base_no"],findings=link["findings"],
-                        methods=[p["method"] for p in link["pairs"]])
-            store(dst,"relation",key,meta)
-            if link["flags"] & 255:
-                stats["diagnostic_only"] += 1
-                # Permit only ambiguous alignment away from an otherwise verified pocket.
-                if link["flags"] & 255 == 1:
-                    obj = original(r["apo_path"],r["apo_sha"],r["apo_pdb"],r["apo_model"])
-                    limited = State(layout,obj,link)
-                    store(dst,"local_control",key,consensus_site(layout,holo,limited))
+        model_start = time.monotonic()
+        context = (layout,holo,target,grid,domains)
+        groups = pair_groups(prepared)
+        copies = (model_map(context,groups) if model_map else
+                  (original_payload(context,group) for group in groups))
+        elapsed_inputs = 0.
+        stats["model_parses"] = 1
+        for rows,parses,seconds in copies:
+            elapsed_inputs += seconds
+            stats["model_parses"] += parses
+            for kind,key,data in rows:
+                if kind=="result":
+                    rec,frame = data
+                    pending[key] = rec
+                    if "reuse_source" not in rec:
+                        base.append(states[key])
+                        prior[key] = frame
+                    continue
+                if kind=="relation" and data["flags"] & 255:
+                    stats["diagnostic_only"] += 1
+                if kind=="state":
+                    states[key] = data
+                    data = data.record()
+                elif kind=="placement":
+                    projections[key] = data
+                elif kind=="local_control":
                     stats["local_controls"] += 1
-                continue
-            obj = original(r["apo_path"],r["apo_sha"],r["apo_pdb"],r["apo_model"])
-            state = State(layout,obj,link)
-            states[key] = state
-            if g["transform"] is None:
-                base.append(state)
-            store(dst,"state",key,state.record())
-            tick = time.monotonic()
-            probe = Neighborhood(obj,r["apo_assembly"],state.instances.values())
-            measurement, fits = compare(layout,holo,state,None,domains=domains)
-            measurement["projection"] = project(probe,target,fits)
-            measurement["support"] = local_support(layout,holo,state,target["xyz"],fits["core"][0])
-            measurement["space"] = grid.measure(probe,fits["core"][0])
-            measurement["original_issues"] = dict(obj.issues)
-            measurement["assignment"] = state.instances
-            projections[key] = placement(layout,holo,state,target,obj,r["apo_assembly"])
-            store(dst,"placement",key,projections[key])
-            if g["transform"] is None:
-                prior[key]=(state,fits)
-            else:
-                source = prior[f'{r["pid"]}.{g["base_no"]}']
-                check = restoration(layout,holo,state,source,g,measurement,probe,target,domains)
-                measurement["reuse_source"] = source[0].key
-                stats[check["status"]] += 1
-                store(dst,"reuse",key,check)
-            pending[key] = measurement
-            ah_time += time.monotonic()-tick
+                elif kind=="reuse":
+                    stats[data["status"]] += 1
+                store(dst,kind,key,data)
         require(len(base)==case["n"],"Wrong base count")
         fixed = np.logical_and.reduce([holo.valid]+[t.valid for t in states.values()])
         store(dst,"source","H",dict(identity=ident,layout=layout.record(),target=target,
                                     reference_environment=environment, fixed_mask=packed(fixed),
                                     domains=domains_spec,original_issues=dict(model.issues),sid=layout.sid))
-        t1 = time.monotonic() - ah_time
+        t1 = model_start
         for key,measurement in pending.items():
             add_fixed(layout,holo,states[key],fixed,measurement)
             risk = assess(layout,holo,states[key],measurement,projections["H"],projections[key])
@@ -259,15 +304,18 @@ def run_site(db, case, out, domains_spec=None):
             stats.update(measurement["flags"])
             store(dst,"HA",key,measurement)
         t2 = time.monotonic()
-        for a,b in combinations(base,2):
-            # Source b -> target a, in numerical (pid,q) order, not lexical order.
-            record,_ = compare(layout,b,a,fixed,reference=prior[a.key][1]["core"][0],domains=domains)
-            store(dst,"AA",a.key+"|"+b.key,record)
-            risk = assess(layout,b,a,record,projections[b.key],projections[a.key],holo)
-            store(dst,"guard_AA",a.key+"|"+b.key,risk)
-            stats["AA_"+risk["decision"]] += 1
+        refs = prior
+        context = (layout,{a.key:a for a in base},fixed,refs,domains,
+                   {a.key:projections[a.key] for a in base},holo)
+        pairs = combinations((a.key for a in base),2)
+        edges = (edge_map(context,pairs) if edge_map else
+                 (edge_payload(context,pair) for pair in pairs))
+        for key,raw,risk,decision in edges:
+            dst.executemany("insert into data values(?,?,?)", (("AA",key,raw),("guard_AA",key,risk)))
+            stats["AA_"+decision] += 1
             stats["apo_apo"] += 1
-            if a.key.split(".")[0]==b.key.split(".")[0]:
+            a,b = key.split("|")
+            if a.split(".")[0]==b.split(".")[0]:
                 stats["within"] += 1
         # Include a direct check against its own source for each non-base copy.
         # These extra comparisons are outside the pre-registered unordered edge count.
@@ -276,9 +324,9 @@ def run_site(db, case, out, domains_spec=None):
                 continue
             rec = pending[key]
             origin = rec["reuse_source"]
-            pair,_ = compare(layout,state,prior[origin][0],fixed,domains=domains)
+            pair,_ = compare(layout,state,states[origin],fixed,domains=domains)
             store(dst,"symmetric_check",key,pair)
-            risk = assess(layout,state,prior[origin][0],pair,projections[key],projections[origin],holo)
+            risk = assess(layout,state,states[origin],pair,projections[key],projections[origin],holo)
             store(dst,"guard_symmetric",key,risk)
             stats["sym_"+risk["decision"]] += 1
             stats["symmetric_checks"] += 1
@@ -287,15 +335,14 @@ def run_site(db, case, out, domains_spec=None):
         stats["fixed_ca"] = int(fixed.sum())
         stats["fixed_pocket"] = int((fixed & layout.mask).sum())
         stats["pocket"] = len(layout.pocket)
-        stats["model_parses"] = original.cache_info().misses+1
-        original.cache_clear()
         dst.commit()
         require(dst.execute("pragma integrity_check").fetchall()==[("ok",)],"Result integrity")
     os.link(temp,out)
     temp.unlink()
     t3 = time.monotonic()
     return dict(pdb=case["pdb"], counts=dict(stats),key=case["sid"],sha256=digest(out)[0],
-                seconds=dict(input=t1-start,holo_apo=t2-t1,apo_apo=t3-t2,total=t3-start))
+                seconds=dict(input=t1-start,holo_apo=t2-t1,apo_apo=t3-t2,total=t3-start,
+                             pair_work_sum=elapsed_inputs))
 
 
 def run(args):

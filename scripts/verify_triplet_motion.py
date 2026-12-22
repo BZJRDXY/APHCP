@@ -1,11 +1,13 @@
-"""Independent readback for the pilot. No measurement masks, transform, fit or scorer imports."""
+"""Independent readback. No measurement masks, transform, fit or scorer imports."""
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from functools import lru_cache
-from itertools import combinations, islice
+from itertools import combinations
 import argparse
 import hashlib
 import json
+import multiprocessing
 from pathlib import Path
 import re
 import zlib
@@ -68,34 +70,47 @@ def operators(block,assembly):
     return results
 
 
-@lru_cache(3)
-def read_source(filename,pin,assembly,model):
+@lru_cache(1)
+def atom_source(filename,pin,model):
     checked(filename,pin)
     block = gemmi.cif.read(filename).sole_block()
-    matrices = operators(block,assembly)
     cols = "id label_asym_id label_seq_id label_comp_id label_atom_id label_alt_id occupancy Cartn_x Cartn_y Cartn_z pdbx_PDB_model_num type_symbol"
-    ca,atoms,tags = defaultdict(list),{},defaultdict(set)
+    cols += " label_entity_id auth_seq_id pdbx_PDB_ins_code"
+    protein=set(block.find_values("_entity_poly.entity_id"))
+    ca,atoms,tags,auth = defaultdict(list),{},defaultdict(set),{}
+    positions,qualities = defaultdict(list),{}
     for record in block.find(["_atom_site."+k for k in cols.split()]):
-        serial,lab,num,res,name,tag,occ,x,y,z,m,el = record
+        serial,lab,num,res,name,tag,occ,x,y,z,m,el,entity,author,ins = record
         if int(m)!=model or occ in ("?",".") or float(occ)<=0 or el in ("H","D","T"):
             continue
         xyz = np.array((float(x),float(y),float(z)))
         seq = int(num) if num.isdigit() else None
         name = gemmi.cif.as_string(name)
+        require(int(serial) not in atoms,"Repeated atom number")
         atoms[int(serial)] = (lab,seq,res,name,tag,xyz)
+        qualities[int(serial)] = (el.upper(),float(occ))
+        if entity in protein and float(occ)>=.5:
+            auth[int(serial)] = gemmi.cif.as_string(author)+gemmi.cif.as_string(ins)
         if seq:
+            positions[lab,seq].append(int(serial))
             if tag not in ("?","."):
                 tags[lab,seq].add(tag)
             if name=="CA":
                 ca[lab,seq].append((res,tag,xyz))
-    return matrices,ca,atoms,tags
+    return block,ca,atoms,tags,auth,positions,qualities
 
 
-def check_positions(layout, state, source, root, register, sequence, stats, error, eid):
+def read_source(filename,pin,assembly,model):
+    block,ca,atoms,tags,*_ = atom_source(filename,pin,model)
+    return operators(block,assembly),ca,atoms,tags
+
+
+def check_positions(layout, state, source, root, register, sequence, stats, error, eid, inventory):
     is_h = state["key"]=="H"
     n = len(layout["names"])
     xyz = np.full((n,3),np.nan)
     ops,ca,raw,tags = source
+    positions,qualities = inventory
     for inst,chain in state["chains"].items():
         start,stop = layout["regions"][inst]
         opname,rot,shift = ops[chain["instance"]]
@@ -136,9 +151,13 @@ def check_positions(layout, state, source, root, register, sequence, stats, erro
                 continue
             j = match[idx-start+1]
             require(j==rec["label_seq"],"Wrong local position")
+            require(sorted(a[0] for a in rec["atoms"])==sorted(positions.get((label,j),[])),
+                    "Incomplete atom inventory")
             for serial,name,el,alt,occ,point in rec["atoms"]:
                 lab,pos,comp,a,tag,p = raw[serial]
                 require((lab,pos,comp,a,tag)==(label,j,rec["comp"],name,alt or "."),"Atom identity")
+                element,q=qualities[serial]
+                require(el==element and abs(q-occ)<1e-6 and (q>=.5)==(occ>=.5), "Atom quality")
                 error("atom_A",rot@p+shift,point)
                 stats["pocket_atoms"]+=1
     idx = np.flatnonzero(np.isfinite(xyz).all(axis=1))
@@ -183,19 +202,10 @@ def contact_check(source, state, result, raw, error, stats):
             stats["member_channels"]+=1
 
 
-@lru_cache(3)
 def receptor_metadata(filename, model):
-    """Look up author identities and occupancy directly, with no guard-side atom list."""
-    block=gemmi.cif.read(filename).sole_block()
-    protein=set(block.find_values("_entity_poly.entity_id"))
-    meta={}
-    keys="id label_entity_id auth_seq_id pdbx_PDB_ins_code occupancy pdbx_PDB_model_num"
-    for serial,entity,auth,ins,occ,m in block.find(["_atom_site."+k for k in keys.split()]):
-        if int(m)!=model or entity not in protein or occ in (".","?") or float(occ)<.5:
-            continue
-        require(int(serial) not in meta,"Duplicate atom serial")
-        meta[int(serial)] = gemmi.cif.as_string(auth)+gemmi.cif.as_string(ins)
-    return meta
+    """Compatibility for historical external controls."""
+    from triplet_sources import digest
+    return atom_source(filename,digest(filename)[0],model)[4]
 
 
 def raw_receptor(source, state, meta):
@@ -355,35 +365,125 @@ def audit_edge(row, x, y, fixed, pocket, stats, error):
         stats["frames"]+=1
 
 
+def selection(args, config):
+    subset = getattr(args, "subset", "first8")
+    tag, start, count = {"remaining132": ("remaining132.ids",8,132),
+                         "first8": ("first8.ids",0,8),
+                         "holdout60": ("sites.ids",0,60)}[subset]
+    expected = "holdout_after_freeze" if subset=="holdout60" else "development"
+    purposes = [subset] + (["DEVELOPMENT_FIRST_EIGHT"] if subset=="first8" else [])
+    require(config["purpose"] in purposes and config["manifest"]==args.manifest_pin,"Split identity")
+    if subset=="holdout60":
+        require(config.get("freeze") and config["freeze"]==args.freeze_pin, "Unfrozen holdout")
+    root = args.development
+    checked(root/"manifest.json",args.manifest_pin)
+    manifest=json.loads((root/"manifest.json").read_bytes())
+    require(manifest["scope"]==expected and manifest["state"]=="PANEL_ONLY" and
+            config["pilot"]==manifest["files"][tag],"Wrong panel")
+    checked(root/"panel.jsonl",manifest["files"]["panel.jsonl"])
+    checked(root/tag,config["pilot"])
+    cases=[json.loads(x) for x in (root/"panel.jsonl").read_bytes().splitlines()]
+    cases=cases[start:start+count]
+    ids=[v["sid"] for v in cases]
+    require(len(set(ids))==count and ids==(root/tag).read_text().splitlines(),"Site identity")
+    return cases
+
+
 def audit(args):
     path=args.out
     report=json.loads((path/"completed.json").read_bytes())
     config=json.loads((path/"run.json").read_bytes())
     pin=hashlib.sha256(json.dumps(config,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     require(report["config"]==pin,"Result/config mismatch")
-    checked(args.development/"manifest.json",args.manifest_pin)
-    manifest=json.loads((args.development/"manifest.json").read_bytes())
-    require(config["manifest"]==args.manifest_pin and manifest["scope"]=="development" and
-            config["pilot"]==manifest["files"]["first8.ids"],"Wrong panel")
-    checked(args.development/"panel.jsonl",manifest["files"]["panel.jsonl"])
-    checked(args.development/"first8.ids",config["pilot"])
-    with (args.development/"panel.jsonl").open() as f:
-        cases=[json.loads(x) for x in islice(f,8)]
-    require(len(cases)==len(report["files"])==8 and [v["sid"] for v in cases]==
-            (args.development/"first8.ids").read_text().splitlines(),"Pilot identity")
+    cases=selection(args,config)
+    require(len(cases)==len(report["files"]) and report["scope"]==config["purpose"], "Receipt count")
+    require(not args.report.exists(),"New audit file required")
     checked(args.source,config["input_pins"]["candidate/candidates.sqlite"])
     checked(args.register/"mapping.sqlite",config["input_pins"]["register/mapping.sqlite"])
     checked(args.register/"chains.sqlite",config["input_pins"]["register/chains.sqlite"])
-    c=readonly(args.source)
-    db=readonly(args.register/"mapping.sqlite")
-    seq=readonly(args.register/"chains.sqlite")
-    stats,eps,summary=Counter(),Counter(),[]
+    work = [(args,config,pin,i,case,item) for i,(case,item) in enumerate(zip(cases,report["files"]),1)]
+    require(all(0<=w[5].get("original_workers",0)<=8 for w in work) and
+            sum(w[5].get("original_workers",0) for w in work)<=min(48,config.get("extra",0)),
+            "Unexpected reader concurrency")
+    work.sort(key=lambda job:-(job[4]["edges"]+80*job[5].get("source_mib",0)))
+    stats,eps,summary=Counter(),Counter(),{}
+    jobs=getattr(args,"jobs",1)
+    with ProcessPoolExecutor(jobs,mp_context=multiprocessing.get_context("spawn")) as pool:
+        for i,counts,delta,record in pool.map(audit_site,work):
+            stats.update(counts)
+            for k,v in delta.items():
+                eps[k]=max(eps[k],v)
+            summary[i]=record
+    for key,name in [("records","records"),("HA","holo_apo"),("AA","apo_apo"),
+                     ("symmetric_check","symmetric_checks")]:
+        require(stats[key]==report["totals"].get(name,0),"Invalid count "+key)
+    result=dict(config=pin,counts=dict(stats),max_error=dict(eps),sites=[summary[k] for k in sorted(summary)])
+    dump(args.report,result)
+    print(stats,eps)
+
+
+def errors(eps):
     def error(key,a,b,limit=1e-6):
         require(np.shape(a)==np.shape(b),"Shape "+key)
         diff=float(np.max(np.abs(np.asarray(a)-b),initial=0.))
         require(diff<=limit,f"Independent {key}: {diff}")
         eps[key]=max(eps[key],diff)
-    for i,(case,item) in enumerate(zip(cases,report["files"]),1):
+    return error
+
+
+def read_apo_set(job):
+    args, f, keys, guarded = job
+    stats,eps,point=Counter(),Counter(),{}
+    error=errors(eps)
+    with closing(readonly(args.source)) as c, closing(readonly(args.register/"mapping.sqlite")) as db, \
+            closing(readonly(args.register/"chains.sqlite")) as seq, closing(readonly(f)) as rd:
+        def get(kind,key):
+            record=rd.execute("select payload from data where kind=? and key=?",(kind,key)).fetchone()
+            require(record, "Missing "+kind)
+            return unpack(record[0])
+        source,root=get("source","H"),get("state","H")
+        layout=source["layout"]
+        pocket=np.zeros(len(layout["names"]),bool)
+        pocket[layout["pocket"]]=True
+        ref=np.full((len(pocket),3),np.nan)
+        ref[root["ca_index"]]=root["ca"]
+        for key,row in keys:
+            state=get("state",key)
+            require(state["key"]==key and state["source_sha"]==row[5],"Apo source")
+            filename,eid,corr=c.execute("""select path,p.exp_id,correspondence from pair p join asset a
+                on p.source_id=a.fid join relation using(pid) join assignment using(aid)
+                where p.pid=? and qualified_no=?""",row[:2]).fetchone()
+            require(dict(json.loads(corr))=={k:v["instance"] for k,v in state["chains"].items()},
+                    "Wrong assigned copy")
+            require(all((v["assembly"],v["model"])==(row[6],row[7]) for v in state["chains"].values()),
+                    "Wrong model or assembly")
+            src=read_source(filename,row[5],row[6],row[7])
+            auth,positions,q=atom_source(filename,row[5],row[7])[4:]
+            contact_check(source,state,get("HA",key),src,error,stats)
+            point[key]=check_positions(layout,state,src,root,db,seq,stats,error,eid,(positions,q))
+            if guarded:
+                observation=get("placement",key)
+                require(observation["key"]==key,"Projection identity")
+                if "projected" in observation:
+                    require(observation.get("members")==[t[0] for t in source["target"]["atoms"]],
+                            "Inconsistent projected member keys")
+                receptor=raw_receptor(src,state,auth)
+                verify_placement(observation,ref,point[key],np.array(source["target"]["xyz"]),
+                                 pocket,error,receptor)
+                stats["placements"]+=1
+                stats["contact_witnesses"]+=len(observation.get("contacts",[]))
+    return point,stats,eps
+
+
+def audit_site(job):
+    args,config,pin,i,case,item=job
+    path=args.out
+    c=readonly(args.source)
+    db=readonly(args.register/"mapping.sqlite")
+    seq=readonly(args.register/"chains.sqlite")
+    stats,eps,summary=Counter(),Counter(),[]
+    error=errors(eps)
+    with closing(c), closing(db), closing(seq):
         f=path/f"site{i:02}.sqlite"
         checked(f,item["sha256"])
         require(item["key"]==case["sid"] and item["config"]==pin,"Site/config mismatch")
@@ -414,53 +514,50 @@ def audit(args):
             stats["records"]+=len(eligible)
             holo_eid,identity=c.execute("select exp_id,identity_json from holo where sid=?",(case["sid"],)).fetchone()
             require(source["identity"]==json.loads(identity),"Holo instance definition")
-            for key,state in rows("state"):
-                require(key==state["key"],"State key")
-                if key=="H":
-                    a,m=source["identity"]["assembly"],source["identity"]["model_scope"][0]
-                    src=read_source(case["source_file"],case["holo_sha"],a,m)
-                    raw_holo=src
-                    eid=holo_eid
-                    require(all(k==chain["instance"] for k,chain in state["chains"].items()),"Holo copy")
-                    require(set(state["chains"])==set(x[0] for x in source["identity"]["binding_instances"]),
-                            "Holo chain set")
-                    for tag,p in zip(source["target"]["atoms"],source["target"]["xyz"]):
-                        member=source["target"]["members"][tag[0]]["identity"]
-                        _,r,t=src[0][member[0]]
-                        atom=src[2][tag[4]]
-                        require((atom[0],atom[2],atom[3])==(member[1],member[6],tag[1]),"Target atom")
-                        error("target_A",r@atom[-1]+t,p)
-                        stats["target_atoms"]+=1
-                else:
-                    row=eligible[key]
-                    filename,eid,corr=c.execute("""select path,p.exp_id,correspondence from pair p join asset a
-                        on p.source_id=a.fid join relation using(pid) join assignment using(aid)
-                        where p.pid=? and qualified_no=?""",row[:2]).fetchone()
-                    require(dict(json.loads(corr))=={k:v["instance"] for k,v in state["chains"].items()},
-                            "Wrong assigned copy")
-                    require(all((v["assembly"],v["model"])==(row[6],row[7]) for v in state["chains"].values()),
-                            "Wrong model or assembly")
-                    src=read_source(filename,row[5],row[6],row[7])
-                    raw=rd.execute("select payload from data where kind='HA' and key=?",(key,)).fetchone()
-                    contact_check(source,state,unpack(raw[0]),src,error,stats)
-                point[key]=check_positions(layout,state,src,root,db,seq,stats,error,eid)
-                if guarded and key!="H":
-                    payload=rd.execute("select payload from data where kind='placement' and key=?",(key,)).fetchone()
-                    require(payload,"Missing projection")
-                    observation=unpack(payload[0])
-                    require(observation["key"]==key,"Projection identity")
-                    if "projected" in observation:
-                        require(observation.get("members")==[t[0] for t in source["target"]["atoms"]],
-                                "Inconsistent projected member keys")
-                    receptor=raw_receptor(src,state,receptor_metadata(filename,row[7]))
-                    # Key order in SQLite may place H after the numbered Apo rows.
-                    ref=np.full_like(point[key],np.nan)
-                    ref[root["ca_index"]]=root["ca"]
-                    verify_placement(observation,ref,point[key],np.array(source["target"]["xyz"]),
-                                     pocket,error,receptor)
-                    seen_placements.add(key)
-                    stats["placements"]+=1
-                    stats["contact_witnesses"]+=len(observation.get("contacts",[]))
+            require({k for k, in rd.execute("select key from data where kind='state'")}==expected|{"H"},
+                    "State membership")
+            require(root["key"]=="H" and root["source_sha"]==case["holo_sha"],"Holo source")
+            a,m=source["identity"]["assembly"],source["identity"]["model_scope"][0]
+            raw_holo=read_source(case["source_file"],case["holo_sha"],a,m)
+            inventory=atom_source(case["source_file"],case["holo_sha"],m)[5:]
+            require(all(k==chain["instance"] for k,chain in root["chains"].items()),"Holo copy")
+            require(set(root["chains"])==set(x[0] for x in source["identity"]["binding_instances"]),
+                    "Holo chain set")
+            target=source["target"]
+            require([v["identity"] for v in target["members"]]==source["identity"]["target_residue_instances"]
+                    and len(target["atoms"])==len(target["xyz"]),"Incomplete target")
+            for tag,p in zip(target["atoms"],target["xyz"]):
+                member=target["members"][tag[0]]["identity"]
+                _,r,t=raw_holo[0][member[0]]
+                atom=raw_holo[2][tag[4]]
+                require((atom[0],atom[2],atom[3],atom[4])==(member[1],member[6],tag[1],tag[2] or "."),
+                        "Target atom")
+                element,q=inventory[1][tag[4]]
+                require(element==tag[3] and abs(q-tag[5])<1e-6 and (q>=.5)==(tag[5]>=.5),"Target quality")
+                error("target_A",r@atom[-1]+t,p)
+                stats["target_atoms"]+=1
+            point["H"]=check_positions(layout,root,raw_holo,root,db,seq,stats,error,holo_eid,inventory)
+            def collect(result):
+                positions,counts,delta=result
+                require(not point.keys() & positions.keys(),"Redundant audit shard")
+                point.update(positions)
+                stats.update(counts)
+                if guarded:
+                    seen_placements.update(positions)
+                for k,v in delta.items():
+                    eps[k]=max(eps[k],v)
+            pairs=defaultdict(list)
+            for key,row in eligible.items():
+                if key in expected:
+                    pairs[row[0]].append((key,row))
+            count=min(len(pairs), item.get("original_workers",0))
+            groups=list(pairs.values())
+            if count>1:
+                with ProcessPoolExecutor(count,mp_context=multiprocessing.get_context("spawn")) as pool:
+                    for result in pool.map(read_apo_set,[(args,f,g,guarded) for g in groups]):
+                        collect(result)
+            else:
+                collect(read_apo_set((args,f,[p for g in groups for p in g],guarded)))
             require(point.keys()==expected|{"H"},"State set")
             diagnostic={k for k,r in eligible.items() if r[-2]&255==1}
             for key,record in rows("local_control"):
@@ -498,10 +595,7 @@ def audit(args):
                 require(not keys,"Missing edge")
             summary.append(dict(pdb=case["pdb"],flags=dict(flags)))
         print(i,case["pdb"],stats["frames"],flush=True)
-    result=dict(config=pin,counts=dict(stats),max_error=dict(eps),sites=summary)
-    require(not args.report.exists(),"New audit file required")
-    dump(args.report,result)
-    print(stats,eps)
+    return i,dict(stats),dict(eps),summary[0]
 
 
 if __name__=="__main__":
@@ -509,4 +603,7 @@ if __name__=="__main__":
     for arg in ("source","register","development","out","report"):
         p.add_argument("--"+arg,type=Path,required=True)
     p.add_argument("--manifest-pin",required=True)
+    p.add_argument("--subset",choices=["first8","remaining132","holdout60"],default="first8")
+    p.add_argument("--freeze-pin")
+    p.add_argument("--jobs",type=int,choices=range(1,33),default=1)
     audit(p.parse_args())
