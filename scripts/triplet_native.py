@@ -150,7 +150,7 @@ def metal_neighbors(probe,points):
     return sorted(hits)
 
 
-def compact_structure(model,assembly,copies,role,target=None):
+def compact_structure(model,assembly,copies,role,target=None,*,gzip_level=3):
     """Emit a selected assembly in native axes. Each copy keeps its own label and atom crosswalk."""
     require(role in ("apo","holo","ligand") and (role=="ligand")==bool(target),"Bad component")
     require(len(set(copies))==len(copies) and copies,"Invalid chain set")
@@ -216,7 +216,7 @@ def compact_structure(model,assembly,copies,role,target=None):
         require(total>count,"Empty assembly instance")
     require(not allowed,"Missing target atom")
     raw=doc.as_string().encode()
-    return hashlib.sha256(raw).hexdigest(),len(raw),total,gzip.compress(raw,compresslevel=3,mtime=0)
+    return hashlib.sha256(raw).hexdigest(),len(raw),total,gzip.compress(raw,compresslevel=gzip_level,mtime=0)
 
 
 @lru_cache(1)
@@ -251,7 +251,9 @@ def motion(holo_model,apo_model,rel,target,identity,assembly):
 
 class BatchCache:
     """Per worker group. Only reuse coordinates with exact source and instance pins."""
-    def __init__(self):
+    def __init__(self,*,gzip_level=3):
+        require(type(gzip_level) is int and gzip_level in (3,6),"Invalid structure compression level")
+        self.gzip_level=gzip_level
         self.stats={"parsed":0,"model_hits":0,"exported":0,"asset_hits":0}
         self.models={}
         self.assets={}
@@ -274,7 +276,7 @@ class BatchCache:
         identity=None if target is None else fingerprint([target["members"],target["atoms"]])
         key=model.pin,model.pdb,model.model,assembly,tuple(sorted(copies)),role,identity
         if key not in self.assets:
-            self.assets[key]=compact_structure(model,assembly,copies,role,target)
+            self.assets[key]=compact_structure(model,assembly,copies,role,target,gzip_level=self.gzip_level)
             self.stats["exported"]+=1
         else:
             self.stats["asset_hits"]+=1

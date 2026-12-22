@@ -124,6 +124,22 @@ class VolumeTest(unittest.TestCase):
         self.assertEqual(list(split_heavy([self.items],{1:11,2:1},10)),[[x] for x in self.items])
         self.assertEqual(list(split_heavy([self.items],{1:9,2:1},10)),[self.items])
 
+    def test_compression_pinned_and_forwarded(self):
+        from types import SimpleNamespace
+        from run_triplet_volumes import engine
+        from triplet_native import BatchCache
+        args=SimpleNamespace(pin_sha="inputs")
+        original=engine(args)
+        self.assertEqual(original["gzip_level"],3)
+        args.gzip_level=6
+        self.assertNotEqual(original,engine(args))
+        with patch("triplet_native.compact_structure") as write:
+            model=SimpleNamespace(pin="x",pdb="p",model=1)
+            BatchCache(gzip_level=6).component(model,1,["A"],"apo")
+            self.assertEqual(write.call_args.kwargs["gzip_level"],6)
+        with self.assertRaises(ValueError):
+            BatchCache(gzip_level=2)
+
     def test_transient_only(self):
         with patch("run_triplet_volumes.create_record",
                    side_effect=[OSError(errno.ESTALE,"delayed"),"ok",ValueError("wrong identity")]) as p:

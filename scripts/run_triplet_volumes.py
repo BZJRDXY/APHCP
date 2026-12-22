@@ -61,9 +61,9 @@ def schedule(items,source,limit):
     return chunks
 
 
-def compute(job):
+def compute(job,gzip_level=3):
     items,source,reg,index=job
-    cache=BatchCache()
+    cache=BatchCache(gzip_level=gzip_level)
     completed,failed=[],[]
     for x in items:
         for attempt in range(2):
@@ -190,7 +190,7 @@ def publish_version(args,items,config,begin,pair_index):
                 start,batch=next(stream)
                 reused=inherit(c,parent,batch)
                 todo=[i for i in batch if member_key(i) not in reused]
-                tasks=[pool.submit(compute,(chunk,args.source,args.register,pair_index))
+                tasks=[pool.submit(compute,(chunk,args.source,args.register,pair_index),config["engine"]["gzip_level"])
                        for chunk in schedule(todo,args.source,args.group)]
                 queued.append((start,batch,reused,tasks))
             start,batch,reused,tasks=queued.pop(0)
@@ -247,7 +247,8 @@ def publish_version(args,items,config,begin,pair_index):
 
 
 def engine(args):
-    return dict(inputs=args.pin_sha,runner=digest(__file__)[0],runtime=runtime())
+    return dict(inputs=args.pin_sha,runner=digest(__file__)[0],runtime=runtime(),
+                gzip_level=getattr(args,"gzip_level",3))
 
 
 def run(args):
@@ -280,6 +281,8 @@ if __name__=="__main__":
     p.add_argument("--jobs",type=int,choices=range(1,65),default=8)
     p.add_argument("--shard",type=int,default=256)
     p.add_argument("--group",type=int,default=4)
+    p.add_argument("--gzip-level",type=int,choices=(3,6),default=3,
+                   help="First-write native CIF compression, pinned for all shards and resumes")
     p.add_argument("--pause-after",type=int)
     p.add_argument("--parent")
     p.add_argument("--parent-pin")
